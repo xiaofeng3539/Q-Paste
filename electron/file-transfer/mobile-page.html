@@ -583,8 +583,13 @@
 
     <script>
         if (window.top === window.self) {
-            const openDesktop = () => {
+            let lastWakeAt = 0;
+            let wasHidden = document.visibilityState !== 'visible';
+            const openDesktop = (bypassThrottle = false) => {
                 if (document.visibilityState !== 'visible') return;
+                const now = Date.now();
+                if (!bypassThrottle && now - lastWakeAt < 300) return;
+                lastWakeAt = now;
                 void fetch('/api/open-desktop', {
                     method: 'POST',
                     mode: 'same-origin',
@@ -593,7 +598,18 @@
                     if (response.status === 401) location.reload();
                 }).catch(() => {});
             };
-            document.addEventListener('visibilitychange', openDesktop);
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') {
+                    wasHidden = true;
+                    return;
+                }
+                const fromHidden = wasHidden;
+                wasHidden = false;
+                openDesktop(fromHidden);
+            });
+            window.addEventListener('pageshow', (event) => {
+                if (event.persisted && document.visibilityState === 'visible') openDesktop(true);
+            });
             openDesktop();
         }
 
@@ -950,9 +966,26 @@
                 if (socket === connection) reconnectTimer = setTimeout(connectWS, 3000);
             };
         }
-        window.addEventListener('online', connectWS);
+        function ensureWsConnected() {
+            if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+                connectWS();
+                return;
+            }
+            if (socket.readyState === WebSocket.OPEN) {
+                try {
+                    socket.send(JSON.stringify({ type: 'identity', device_id: deviceId, device_name: deviceName }));
+                } catch {
+                    try { socket.close(); } catch {}
+                    connectWS();
+                }
+            }
+        }
+        window.addEventListener('online', ensureWsConnected);
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) connectWS();
+            if (!document.hidden) ensureWsConnected();
+        });
+        window.addEventListener('pageshow', (event) => {
+            if (event.persisted) ensureWsConnected();
         });
         connectWS();
 

@@ -10,9 +10,10 @@ import OcrRegionSelector from './OcrRegionSelector'
 import OcrResultPanel from './OcrResultPanel'
 import JsonTreeView from './JsonTreeView'
 import { inspectClipboardText } from '../lib/smart-inspect'
-import { canSaveOcrResult, createOcrWorkerSession, cropImageForOcr, invalidateOcrTask, isValidOcrRegion, mapViewportOcrRegionToImage, normalizeOcrText, ocrActionErrorMessage, ocrErrorMessage, openOcrSelection, shouldApplyOcrResult, type OcrRegion } from '../lib/ocr'
+import { canSaveOcrResult, createOcrWorkerSession, cropImageForOcr, invalidateOcrTask, isValidOcrRegion, normalizeOcrText, ocrActionErrorMessage, ocrErrorMessage, openOcrSelection, shouldApplyOcrResult, type OcrRegion } from '../lib/ocr'
 import { appendRichTextPasteValue, appendTextContextPasteValue, getTextContextCopyValue, insertTextAtSelection, supportsTextContextMenu } from '../lib/text-context-menu'
 import { buildHtmlPreviewDoc, getHtmlPreviewFrameKey, isHtmlPreviewReady } from '../lib/html-preview'
+import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 
 interface DetailViewProps {
   item: ClipboardItem | null
@@ -119,9 +120,7 @@ export default function DetailView({
   const [ocrBusy, setOcrBusy] = useState(false)
   const [ocrStage, setOcrStage] = useState('')
   const [ocrSelecting, setOcrSelecting] = useState(false)
-  const [ocrRegion, setOcrRegion] = useState<OcrRegion | null>(null)
-  const [ocrCropRegion, setOcrCropRegion] = useState<OcrRegion | null>(null)
-  const [ocrImageLayout, setOcrImageLayout] = useState<{ naturalWidth: number; naturalHeight: number; displayedWidth: number; displayedHeight: number } | null>(null)
+  const lastOcrRegion = useRef<OcrRegion | null>(null)
   const [ocrResult, setOcrResult] = useState('')
   const [ocrError, setOcrError] = useState<string | null>(null)
   const [ocrActionError, setOcrActionError] = useState<string | null>(null)
@@ -170,9 +169,7 @@ export default function DetailView({
     setShowTagInput(false)
     setShowSensitive(false)
     setOcrSelecting(false)
-    setOcrRegion(null)
-    setOcrCropRegion(null)
-    setOcrImageLayout(null)
+    lastOcrRegion.current = null
     setOcrResult('')
     setOcrError(null)
     setOcrActionError(null)
@@ -197,17 +194,6 @@ export default function DetailView({
   useEffect(() => {
     if (!isEditing) setEditContent('')
   }, [isEditing])
-
-  useEffect(() => {
-    if (!ocrRegion || !ocrImageLayout) return
-    setOcrCropRegion(mapViewportOcrRegionToImage(
-      ocrRegion,
-      { width: ocrImageLayout.naturalWidth, height: ocrImageLayout.naturalHeight },
-      { width: ocrImageLayout.displayedWidth, height: ocrImageLayout.displayedHeight },
-      scale,
-      pos,
-    ))
-  }, [ocrRegion, ocrImageLayout, scale, pos])
 
   useEffect(() => () => {
     ocrTaskIdRef.current = invalidateOcrTask(ocrTaskIdRef.current)
@@ -387,6 +373,16 @@ export default function DetailView({
     closeLightbox()
   }
 
+  useBackHandler(ocrSelecting, closeOcrSelection, BACK_PRIORITY.OCR_SELECT)
+  useBackHandler(lightboxOpen && !ocrSelecting, closeLightbox, BACK_PRIORITY.LIGHTBOX)
+  useBackHandler(qrOpen, () => setQrOpen(false), BACK_PRIORITY.LIGHTBOX)
+  useBackHandler(Boolean(textContextMenu), () => setTextContextMenu(null), BACK_PRIORITY.POPOVER_MENU)
+  useBackHandler(floralMenuOpen, () => setFloralMenuOpen(false), BACK_PRIORITY.POPOVER_MENU)
+  useBackHandler(isEditing, cancelEdit, BACK_PRIORITY.INLINE_EDIT)
+  useBackHandler(isEditingAlias, cancelAlias, BACK_PRIORITY.INLINE_EDIT)
+  useBackHandler(showTagInput, () => { setShowTagInput(false); setTagDraft('') }, BACK_PRIORITY.INLINE_EDIT)
+  useBackHandler(Boolean(ocrResult || ocrError), () => { setOcrResult(''); setOcrError(null); setOcrActionError(null) }, BACK_PRIORITY.PANEL)
+
   useEffect(() => {
     if (!lightboxOpen) return
     function onKeyDown(e: KeyboardEvent) {
@@ -507,13 +503,14 @@ export default function DetailView({
       ? displayContent.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
       : displayContent.trim()
   const filePaths = isFiles ? parseFilePaths(item.content) : []
-  const runOcr = async () => {
+  const runOcr = async (region: OcrRegion) => {
     if (ocrBusy) return
     const src = imageContent || item.content
-    if (!src || !item || !ocrCropRegion || !isValidOcrRegion(ocrCropRegion)) {
-      setOcrError('请将选区移动到图片文字上后重试')
+    if (!src || !isValidOcrRegion(region)) {
+      setOcrError('请重新框选图片中的文字')
       return
     }
+    lastOcrRegion.current = region
     const taskId = ++ocrTaskIdRef.current
     const itemId = item.id
     const isCurrent = () => shouldApplyOcrResult({ startedItemId: itemId, currentItemId: currentItemIdRef.current ?? -1, startedTaskId: taskId, currentTaskId: ocrTaskIdRef.current })
@@ -522,7 +519,7 @@ export default function DetailView({
     setOcrActionError(null)
     try {
       setOcrStage('正在准备本地 OCR…')
-      const cropped = await cropImageForOcr(src, ocrCropRegion)
+      const cropped = await cropImageForOcr(src, region)
       if (!isCurrent()) return
       const result = await ocrSession.recognize(cropped, (progress) => {
         if (isCurrent()) setOcrStage(progress > 0 ? `正在识别 ${Math.round(progress * 100)}%` : '正在初始化 OCR…')
@@ -755,7 +752,9 @@ export default function DetailView({
               const content = normalizeOcrText(ocrResult)
               await onSaveToFloral({ ...item, type: 'text', content, preview: content.slice(0, 100) }, 'new', content)
             } : undefined}
-            onRetry={() => { setOcrError(null); void runOcr() }}
+            onRetry={() => {
+              if (lastOcrRegion.current) void runOcr(lastOcrRegion.current)
+            }}
             onClose={() => { setOcrResult(''); setOcrError(null); setOcrActionError(null) }}
           />
         )}
@@ -1261,7 +1260,7 @@ export default function DetailView({
           className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm overflow-hidden"
           onWheel={handleWheel}
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) {
+            if (e.button === 0 && e.target === e.currentTarget) {
               if (ocrSelecting) closeOcrSelection()
               else closeLightbox()
             }
@@ -1270,7 +1269,7 @@ export default function DetailView({
           <div className="absolute top-0 left-0 right-0 h-12 flex items-center justify-between px-4 z-10 pointer-events-none">
             <div className="flex items-center gap-1.5 text-xs text-zinc-400 pointer-events-auto">
               {ocrSelecting ? (
-                <span>滚轮缩放 · 拖动图片或选区后识别</span>
+                <span>拖动框选文字 · 松手识别 · 滚轮缩放 · Esc 取消</span>
               ) : (
                 <>
                   <ZoomIn className="w-3.5 h-3.5" />
@@ -1286,15 +1285,7 @@ export default function DetailView({
             </div>
 
             <div className="flex items-center gap-2 pointer-events-auto">
-              {ocrSelecting ? (
-                <button
-                  onClick={() => { closeOcrSelection(); void runOcr() }}
-                  disabled={ocrBusy || !ocrCropRegion}
-                  className="h-7 px-3 rounded-full bg-blue-500 hover:bg-blue-400 disabled:opacity-50 text-xs text-white transition-colors"
-                >
-                  识别选区
-                </button>
-              ) : (
+              {!ocrSelecting && (
                 <button
                   onClick={() => { setScale(1); setPos({ x: 0, y: 0 }) }}
                   className="w-7 h-7 flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 text-zinc-400 hover:text-zinc-200 transition-colors"
@@ -1317,13 +1308,11 @@ export default function DetailView({
               <OcrRegionSelector
                 src={imageContent || item.content}
                 alt={item.preview}
-                region={ocrRegion}
-                onChange={setOcrRegion}
-                disabled={ocrBusy}
-                imageClassName="max-w-[90vw] max-h-[calc(100vh-4rem)]"
+                onSelect={(region) => {
+                  closeOcrSelection()
+                  void runOcr(region)
+                }}
                 imageTransform={`translate(${pos.x}px, ${pos.y}px) scale(${scale})`}
-                onImageMouseDown={handleMouseDown}
-                onImageLayout={setOcrImageLayout}
               />
             </div>
           ) : (

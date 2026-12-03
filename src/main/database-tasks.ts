@@ -15,8 +15,8 @@ export type DatabaseTask =
   | { kind: 'open'; layout: StorageLayout }
   | { kind: 'snapshot'; source: string; target: string }
   | { kind: 'backup-db'; layout: StorageLayout; target: string }
-  | { kind: 'backup-json'; layout: StorageLayout; version: string; target?: string; previousHash?: string }
-  | { kind: 'import-json'; layout: StorageLayout; file: string }
+  | { kind: 'backup-json'; layout: StorageLayout; version: string; target?: string; previousHash?: string; cloud?: boolean }
+  | { kind: 'import-json'; layout: StorageLayout } & ({ file: string } | { payload: string })
   | { kind: 'sync-import'; layout: StorageLayout; items: SyncImportItem[]; maxRecords?: number }
   | { kind: 'sync-export'; layout: StorageLayout }
   | { kind: 'insert'; layout: StorageLayout; item: HistoryItemInput; options: { dedupe: boolean; maxRecords?: number } }
@@ -29,7 +29,7 @@ export type DatabaseTaskResult<T extends DatabaseTask> =
     : T extends { kind: 'snapshot' | 'flush' } ? void
       : T extends { kind: 'backup-db' } ? boolean
       : T extends { kind: 'insert' } ? HistoryInsertResult
-        : T extends { kind: 'backup-json' } ? { hash: string; payload: string | null }
+        : T extends { kind: 'backup-json' } ? { hash: string; payload: string | null; count?: number }
         : T extends { kind: 'import-json' } ? { count: number; duplicates: number; skipped: number }
         : T extends { kind: 'sync-import' } ? SyncImportResult[]
         : T extends { kind: 'sync-export' } ? SyncExportRow[]
@@ -77,7 +77,7 @@ function backupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind: 'bac
   const extraSelect = extraCols.length ? `, ${extraCols.join(', ')}` : ''
   const statement = db.prepare(`SELECT id, type, content, preview, char_count, storage_size, created_at,
     is_pinned, pinned_at, alias, tags, is_sensitive, sort_order, vault_sort_order${extraSelect} FROM items
-    ${task.target ? '' : 'WHERE is_sensitive = 0'} ORDER BY id`)
+    ${task.target ? '' : task.cloud ? "WHERE is_sensitive = 0 AND type != 'files'" : 'WHERE is_sensitive = 0'} ORDER BY id`)
   const items: ReturnType<typeof statement.getAsObject>[] = []
   while (statement.step()) {
     const row = statement.getAsObject()
@@ -92,7 +92,7 @@ function backupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind: 'bac
   const hash = createHash('sha256').update(JSON.stringify(data)).digest('hex')
   if (!task.target && hash === task.previousHash) return { hash, payload: null }
   const payload = JSON.stringify({ ...data, exportedAt: new Date().toISOString() }, null, 2)
-  if (!task.target) return { hash, payload }
+  if (!task.target) return task.cloud ? { hash, payload, count: items.length } : { hash, payload }
   const temp = `${task.target}.${randomUUID()}.tmp`
   try {
     fs.writeFileSync(temp, payload, { encoding: 'utf8', flush: true })
@@ -215,7 +215,9 @@ function storePortableImage(layout: StorageLayout, data: string): string {
 }
 
 function importBackupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind: 'import-json' }>) {
-  const data = JSON.parse(fs.readFileSync(task.file, 'utf8'))
+  const cloud = 'payload' in task
+  const data = JSON.parse(cloud ? task.payload : fs.readFileSync(task.file, 'utf8'))
+  if (cloud && data?.app !== 'Q-Paste') throw new Error('无效的 Q-Paste 云端备份')
   const items = Array.isArray(data) ? data : data?.items
   if (!Array.isArray(items)) throw new Error('无效的 Q-Paste JSON 备份')
   return db.transaction(() => {
@@ -223,17 +225,29 @@ function importBackupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind
     const hasOcr = cols.has('ocr_text')
     const hasSource = cols.has('source_app')
     const result = { count: 0, duplicates: 0, skipped: 0 }
-    const same = db.prepare('SELECT id FROM items WHERE type = :type AND content = :content LIMIT 1')
+    const keyFor = (type: string, content: string) => {
+      const value = type === 'image' ? Buffer.from(content.split(',')[1] ?? '', 'base64') : content
+      return type + ':' + createHash('sha256').update(value).digest('hex')
+    }
+    const known = new Set<string>()
+    const existing = db.prepare('SELECT type, content FROM items')
+    while (existing.step()) {
+      const row = existing.getAsObject()
+      const type = String(row.type)
+      const content = readStoredContent(type, String(row.content ?? ''), task.layout)
+      if (content) known.add(keyFor(type, content))
+    }
     for (const row of items) {
       if (!row || typeof row.content !== 'string' || !row.content || isStoredTextReference(row.content)) {
         result.skipped++
         continue
       }
       const type = ['text', 'url', 'image', 'html', 'files'].includes(row.type) ? row.type : 'text'
-      if (type === 'image' && !row.content.startsWith('data:')) { result.skipped++; continue }
+      if ((cloud && (row.is_sensitive || type === 'files')) ||
+          (type === 'image' && !row.content.startsWith('data:'))) { result.skipped++; continue }
+      const key = keyFor(type, row.content)
+      if (known.has(key)) { result.duplicates++; continue }
       const content = type === 'image' ? storePortableImage(task.layout, row.content) : row.content
-      same.bind({ ':type': type, ':content': content })
-      if (same.step()) { result.duplicates++; continue }
       let tags = row.tags
       if (typeof tags === 'string') {
         try { tags = JSON.parse(tags) } catch { tags = [] }
@@ -258,6 +272,7 @@ function importBackupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind
         pinned_at, alias, tags, is_sensitive, sort_order, vault_sort_order${extraColNames})
         VALUES (:type, :content, :preview, :chars, :bytes, :created, :pinned, :pinnedAt,
         :alias, :tags, :sensitive, :sort, :vaultSort${extraColVals})`, bindings)
+      known.add(key)
       result.count++
     }
     return result

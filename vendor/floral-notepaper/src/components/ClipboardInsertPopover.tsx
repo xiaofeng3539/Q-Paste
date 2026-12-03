@@ -3,6 +3,7 @@ import {
   listClipboardHistory,
   type ClipboardHistoryEntry,
 } from "../features/clipboardHistory/api";
+import { FLORAL_BACK_PRIORITY, useFloralBackHandler } from "../features/navigation/backNavigation";
 
 interface ClipboardInsertPopoverProps {
   open: boolean;
@@ -99,6 +100,8 @@ export function ClipboardInsertPopover({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [open, onClose]);
+
+  useFloralBackHandler(open, onClose, FLORAL_BACK_PRIORITY.POPOVER);
 
   if (!open) return null;
 

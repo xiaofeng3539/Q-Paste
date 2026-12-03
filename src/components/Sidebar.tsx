@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import Sortable from 'sortablejs'
 import { ClipboardItem, ItemType } from '../types'
@@ -341,6 +342,7 @@ export default function Sidebar({
       setBatchTagDraft('')
     }
   }, [selectedIds])
+  useBackHandler(showBatchTagInput, () => { setShowBatchTagInput(false); setBatchTagDraft('') }, BACK_PRIORITY.INLINE_EDIT)
   // 历史和金库支持按类型筛选后拖拽。搜索、标签或来源筛选时停用拖拽。
   const draggable = !searchQuery.trim() && selectedTag === null && !selectedSource
   const hasRows = flatRows.length > 0

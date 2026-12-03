@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { canSaveOcrResult, createOcrWorkerSession, fitOcrCanvas, invalidateOcrTask, isValidOcrRegion, mapViewportOcrRegionToImage, normalizeOcrText, ocrActionErrorMessage, ocrErrorMessage, openOcrSelection, shouldApplyOcrResult, validateOcrConfig } from '../src/lib/ocr'
+import { getOcrSelectionRegion } from '../src/lib/ocr'
+
+it('draws backwards and clamps a selection dragged outside the image', () => {
+  expect(getOcrSelectionRegion({ x: 80, y: 70 }, { x: -20, y: 10 }, { width: 100, height: 100 }))
+    .toEqual({ x: 0, y: 10, width: 80, height: 60 })
+})
+
+it('treats a click as an invalid selection', () => {
+  const point = { x: 20, y: 20 }
+  expect(isValidOcrRegion(getOcrSelectionRegion(point, point, { width: 100, height: 100 }))).toBe(false)
+})
 
 describe('OCR 本地资源配置', () => {
   it('缺少本地语言模型时返回可读错误', () => {

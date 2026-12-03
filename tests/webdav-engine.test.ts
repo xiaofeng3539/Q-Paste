@@ -140,6 +140,14 @@ describe('WebDAV 云同步引擎', () => {
     expect(texts).toContain('second-item')
   })
 
+  it('replaces the cloud backup at the same path and reports an absent backup', async () => {
+    const backup = 'backup/qpaste-backup.json'
+    expect(await b.downloadFile(backup)).toBeNull()
+    await a.uploadFile(backup, Buffer.from('first backup'))
+    await a.uploadFile(backup, Buffer.from('replacement'))
+    expect(await b.downloadFile(backup)).toBe('replacement')
+  })
+
   it('内容指纹稳定：同内容同 hash（墓碑匹配前提）', () => {
     expect(computeContentHash('abc')).toBe(computeContentHash('abc'))
     expect(computeContentHash('abc')).not.toBe(computeContentHash('abd'))

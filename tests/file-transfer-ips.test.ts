@@ -21,6 +21,14 @@ afterEach(() => {
 })
 
 describe('文件传输 IP 选择', () => {
+  it('排除代理隧道和不在私有范围内的 172 地址', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('linux')
+    vi.spyOn(os, 'networkInterfaces').mockReturnValue({
+      tun0: [address('10.8.0.1')], WireGuard: [address('10.9.0.1')],
+      Ethernet: [address('172.15.0.1'), address('172.32.0.1'), address('172.31.0.5')],
+    })
+    await expect(getAvailableIps()).resolves.toEqual(['172.31.0.5'])
+  })
   function windows() {
     vi.spyOn(os, 'platform').mockReturnValue('win32')
     vi.spyOn(os, 'networkInterfaces').mockReturnValue({

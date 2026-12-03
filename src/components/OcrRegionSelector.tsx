@@ -1,107 +1,86 @@
-import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
-import type { OcrRegion } from '../lib/ocr'
+import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { getOcrSelectionRegion, isValidOcrRegion, type OcrRegion } from '../lib/ocr'
 
-interface OcrRegionSelectorProps {
+interface Props {
   src: string
   alt: string
-  region: OcrRegion | null
-  onChange: (region: OcrRegion) => void
-  disabled?: boolean
-  imageClassName?: string
-  imageTransform?: string
-  onImageMouseDown?: (event: MouseEvent<HTMLImageElement>) => void
-  onImageLayout?: (layout: { naturalWidth: number; naturalHeight: number; displayedWidth: number; displayedHeight: number }) => void
+  onSelect: (region: OcrRegion) => void
+  imageTransform: string
 }
 
-type DragMode = 'move' | 'nw' | 'ne' | 'sw' | 'se'
+export default function OcrRegionSelector({ src, alt, onSelect, imageTransform }: Props) {
+  const surface = useRef<HTMLDivElement>(null)
+  const image = useRef<HTMLImageElement>(null)
+  const drag = useRef<{ id: number; start: { x: number; y: number } } | null>(null)
+  const [size, setSize] = useState({ width: 0, height: 0 })
+  const [draft, setDraft] = useState<OcrRegion | null>(null)
 
-export default function OcrRegionSelector({ src, alt, region, onChange, disabled = false, imageClassName = 'max-w-full max-h-full', imageTransform, onImageMouseDown, onImageLayout }: OcrRegionSelectorProps) {
-  const imageRef = useRef<HTMLImageElement>(null)
-  const dragRef = useRef<{ mode: DragMode; startX: number; startY: number; region: OcrRegion } | null>(null)
-  const [imageSize, setImageSize] = useState({ width: 0, height: 0 })
+  useEffect(() => { surface.current?.focus() }, [])
 
-  useEffect(() => {
-    dragRef.current = null
-  }, [src, disabled])
-
-  const displayedRegion = region && imageSize.width > 0 && imageSize.height > 0
-    ? {
-        left: `${(region.x / imageSize.width) * 100}%`,
-        top: `${(region.y / imageSize.height) * 100}%`,
-        width: `${(region.width / imageSize.width) * 100}%`,
-        height: `${(region.height / imageSize.height) * 100}%`,
-      }
-    : null
-
-  const handleLoad = () => {
-    const image = imageRef.current
-    if (!image) return
-    const size = { width: image.naturalWidth, height: image.naturalHeight }
-    setImageSize(size)
-    onImageLayout?.({ naturalWidth: size.width, naturalHeight: size.height, displayedWidth: image.offsetWidth, displayedHeight: image.offsetHeight })
-    if (!region) {
-      onChange({
-        x: Math.round(size.width * 0.15),
-        y: Math.round(size.height * 0.35),
-        width: Math.round(size.width * 0.7),
-        height: Math.round(size.height * 0.3),
-      })
+  function point(event: PointerEvent, img: HTMLImageElement) {
+    const rect = img.getBoundingClientRect()
+    return {
+      x: Math.round((event.clientX - rect.left) * img.naturalWidth / rect.width),
+      y: Math.round((event.clientY - rect.top) * img.naturalHeight / rect.height),
     }
   }
 
-  const startDrag = (event: PointerEvent<HTMLElement>, mode: DragMode) => {
-    if (disabled || !region) return
+  function start(event: PointerEvent<HTMLDivElement>) {
+    const img = image.current
+    if (!img || !size.width || event.button !== 0 || drag.current) return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
-    dragRef.current = { mode, startX: event.clientX, startY: event.clientY, region }
+    drag.current = { id: event.pointerId, start: point(event, img) }
   }
 
-  const handleMove = (event: PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current
-    const image = imageRef.current
-    if (!drag || !image || !imageSize.width || !imageSize.height) return
-    const dx = Math.round(((event.clientX - drag.startX) / image.offsetWidth) * imageSize.width)
-    const dy = Math.round(((event.clientY - drag.startY) / image.offsetHeight) * imageSize.height)
-    let { x, y, width, height } = drag.region
-
-    if (drag.mode === 'move') {
-      x += dx
-      y += dy
-    } else {
-      if (drag.mode.includes('w')) { x += dx; width -= dx }
-      if (drag.mode.includes('n')) { y += dy; height -= dy }
-      if (drag.mode.includes('e')) width += dx
-      if (drag.mode.includes('s')) height += dy
+  function update(event: PointerEvent, finish = false) {
+    const active = drag.current
+    const img = image.current
+    if (!active || active.id !== event.pointerId || !img) return
+    const region = getOcrSelectionRegion(active.start, point(event, img), size)
+    if (!finish) {
+      setDraft(region)
+      return
     }
+    drag.current = null
+    setDraft(null)
+    if (isValidOcrRegion(region)) onSelect(region)
+  }
 
-    width = Math.max(8, Math.min(width, imageSize.width))
-    height = Math.max(8, Math.min(height, imageSize.height))
-    x = Math.max(0, Math.min(x, imageSize.width - width))
-    y = Math.max(0, Math.min(y, imageSize.height - height))
-    onChange({ x, y, width, height })
+  function cancel(event: PointerEvent) {
+    if (drag.current?.id !== event.pointerId) return
+    drag.current = null
+    setDraft(null)
   }
 
   return (
-    <div className="relative inline-flex max-w-full select-none" onPointerMove={handleMove} onPointerUp={() => { dragRef.current = null }} onPointerCancel={() => { dragRef.current = null }}>
-      <img ref={imageRef} src={src} alt={alt} onLoad={handleLoad} onMouseDown={onImageMouseDown} className={`${imageClassName} object-contain rounded-lg`} style={imageTransform ? { transform: imageTransform, transformOrigin: 'center center' } : undefined} draggable={false} />
-      {displayedRegion && (
-        <div
-          className="absolute border-2 border-blue-400 bg-blue-400/15 touch-none cursor-move"
-          style={displayedRegion}
-          onPointerDown={(event) => startDrag(event, 'move')}
-        >
-          {(['nw', 'ne', 'sw', 'se'] as DragMode[]).map((corner) => (
-            <span
-              key={corner}
-              className={`absolute w-3 h-3 rounded-sm bg-blue-400 ${corner.includes('n') ? '-top-1.5' : '-bottom-1.5'} ${corner.includes('w') ? '-left-1.5' : '-right-1.5'} cursor-${corner === 'nw' || corner === 'se' ? 'nwse' : 'nesw'}-resize`}
-              onPointerDown={(event) => {
-                event.stopPropagation()
-                startDrag(event, corner)
-              }}
-            />
-          ))}
-        </div>
-      )}
+    <div
+      ref={surface}
+      tabIndex={0}
+      aria-label="OCR selection"
+      className="relative inline-flex shrink-0 cursor-crosshair select-none touch-none outline-none"
+      style={{ transform: imageTransform }}
+      onPointerDown={start}
+      onPointerMove={update}
+      onPointerUp={(event) => update(event, true)}
+      onPointerCancel={cancel}
+      onLostPointerCapture={cancel}
+      onWheel={(event) => { if (drag.current) event.stopPropagation() }}
+    >
+      <img ref={image} src={src} alt={alt} draggable={false}
+        onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+        className="block max-w-[90vw] max-h-[calc(100vh-4rem)] object-contain" />
+      <div
+        data-testid={draft ? 'ocr-drag-box' : undefined}
+        className={draft ? 'pointer-events-none absolute border border-white' : 'pointer-events-none absolute inset-0 bg-black/50'}
+        style={draft ? {
+          left: draft.x / size.width * 100 + '%',
+          top: draft.y / size.height * 100 + '%',
+          width: draft.width / size.width * 100 + '%',
+          height: draft.height / size.height * 100 + '%',
+          boxShadow: '0 0 0 200vmax rgb(0 0 0 / 50%)',
+        } : undefined}
+      />
     </div>
   )
 }

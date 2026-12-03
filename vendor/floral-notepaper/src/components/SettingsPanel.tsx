@@ -21,6 +21,7 @@ import { DEFAULT_TILE_COLOR, normalizeTileColor } from "../features/settings/til
 import { applyTheme, watchSystemTheme } from "../features/settings/theme";
 import { LOCALE_OPTIONS } from "../locales/locale-whitelist";
 import { SlidingButtonGroup } from "./SlidingButtonGroup";
+import { FLORAL_BACK_PRIORITY, useFloralBackHandler } from "../features/navigation/backNavigation";
 
 const HARMONY_FONT_LICENSE_URL = new URL("../assets/fonts/LICENSE_Fonts", import.meta.url).href;
 
@@ -668,6 +669,8 @@ function ShortcutRecorder({ value, onChange, checkShortcut = checkGlobalShortcut
     document.addEventListener("mousedown", handleClick);
     return () => document.removeEventListener("mousedown", handleClick);
   }, [recorder.isRecording, recorder.cancelRecording]);
+
+  useFloralBackHandler(recorder.isRecording, recorder.cancelRecording, FLORAL_BACK_PRIORITY.SHORTCUT_RECORDING);
 
   const liveDisplay =
     recorder.isRecording && recorder.heldKeys.length > 0

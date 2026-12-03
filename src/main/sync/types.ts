@@ -54,6 +54,10 @@ export interface CloudSyncStatus {
   receivedItems: number
 }
 
+export type CloudBackupResult =
+  | { ok: true; count: number; duplicates: number; skipped: number }
+  | { ok: false; error?: string; missing?: true }
+
 /** toggleWebDav 结果：失败时带归因（auth=鉴权失败 / network=网络断开 / server=服务器异常） */
 export interface WebDavToggleResult {
   ok: boolean

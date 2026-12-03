@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo, useEffect, useRef } from "react";
+import { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import Markdown from "react-markdown";
@@ -14,20 +14,107 @@ import type { Components } from "react-markdown";
 import "katex/dist/katex.min.css";
 import remarkAlerts from "./remarkAlerts";
 import { resolveMarkdownImageSrc } from "./imageSrc";
+import { computePreviewImageBox, type ImageDimensions } from "./imagePreviewUtils";
+import { setCurrentWindowImagePreviewActive } from "../windows/controls";
+import { FLORAL_BACK_PRIORITY, useFloralBackHandler } from "../navigation/backNavigation";
 
-function ImageViewer({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
+function ImageViewer({
+  src,
+  alt,
+  initialNaturalSize,
+  onClose,
+}: {
+  src: string;
+  alt: string;
+  initialNaturalSize?: ImageDimensions | null;
+  onClose: () => void;
+}) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const closedRef = useRef(false);
+  const pointerDownOnImageRef = useRef(false);
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<ImageDimensions | null>(initialNaturalSize ?? null);
+  const [viewport, setViewport] = useState<ImageDimensions>(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth : 0,
+    height: typeof window !== "undefined" ? window.innerHeight : 0,
+  }));
   const dragRef = useRef({ startX: 0, startY: 0, x: 0, y: 0 });
   const reset = () => setView({ scale: 1, x: 0, y: 0 });
   const { t } = useTranslation();
+
+  const closePreview = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    const dialog = dialogRef.current;
+    if (dialog?.open) dialog.close();
+    onCloseRef.current();
+  }, []);
+
   useEffect(() => {
     // 原生模态框负责焦点限制、Esc 和关闭后的焦点恢复，不受预览区裁剪影响。
     const dialog = dialogRef.current;
+    closedRef.current = false;
     dialog?.showModal();
-    return () => dialog?.close();
+    return () => {
+      closedRef.current = true;
+      if (dialog?.open) dialog.close();
+    };
   }, []);
+
+  useEffect(() => {
+    void setCurrentWindowImagePreviewActive(true).catch(() => undefined);
+    return () => {
+      void setCurrentWindowImagePreviewActive(false).catch(() => undefined);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+    }
+  }, [src]);
+
+  useEffect(() => {
+    const updateViewport = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener("resize", updateViewport);
+    return () => window.removeEventListener("resize", updateViewport);
+  }, []);
+
+  useFloralBackHandler(true, closePreview, FLORAL_BACK_PRIORITY.IMAGE_PREVIEW);
+
+  useEffect(() => {
+    // 窗口失焦（点击软件外部区域）或 Esc 均退出预览（鼠标侧键由 useFloralBackHandler 接管）。
+    let disposed = false;
+    let unlistenClose: (() => void) | undefined;
+    const listener = window.electronAPI?.floralListen?.("image-preview-close", () => {
+      if (!disposed) closePreview();
+    });
+    void listener?.then((off) => {
+      if (disposed) off();
+      else unlistenClose = off;
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closePreview();
+      }
+    };
+    window.addEventListener("blur", closePreview);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      disposed = true;
+      window.removeEventListener("blur", closePreview);
+      window.removeEventListener("keydown", onKeyDown);
+      unlistenClose?.();
+    };
+  }, [closePreview]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -57,7 +144,12 @@ function ImageViewer({ src, alt, onClose }: { src: string; alt: string; onClose:
       x: dragRef.current.x + event.clientX - dragRef.current.startX,
       y: dragRef.current.y + event.clientY - dragRef.current.startY,
     }));
-    const onEnd = () => setDragging(false);
+    const onEnd = () => {
+      setDragging(false);
+      window.setTimeout(() => {
+        pointerDownOnImageRef.current = false;
+      }, 0);
+    };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onEnd);
     window.addEventListener("blur", onEnd);
@@ -68,13 +160,29 @@ function ImageViewer({ src, alt, onClose }: { src: string; alt: string; onClose:
     };
   }, [dragging]);
 
+  const imageBox = naturalSize
+    ? computePreviewImageBox(naturalSize.width, naturalSize.height, viewport.width, viewport.height)
+    : null;
+
   return createPortal(
     <dialog
       ref={dialogRef}
       aria-label={t("markdown.imagePreview", { defaultValue: "图片预览" })}
-      onClose={onClose}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
-      className="m-auto p-0 border-0 bg-black/90 text-white backdrop:bg-black/70 overflow-hidden"
+      onClose={closePreview}
+      onMouseDown={(event) => {
+        if (event.button === 0 && event.target === event.currentTarget) {
+          event.preventDefault();
+          closePreview();
+        }
+      }}
+      onClick={(event) => {
+        if (pointerDownOnImageRef.current) {
+          pointerDownOnImageRef.current = false;
+          return;
+        }
+        if (event.target === event.currentTarget) closePreview();
+      }}
+      className="m-auto p-0 border-0 bg-black/90 backdrop-blur-sm text-white backdrop:bg-black/70 overflow-hidden electron-no-drag"
       style={{ width: "100vw", height: "100vh", maxWidth: "100vw", maxHeight: "100vh" }}
     >
       <div className="absolute top-0 left-0 right-0 h-12 flex items-center justify-between px-4 z-10 pointer-events-none">
@@ -86,35 +194,60 @@ function ImageViewer({ src, alt, onClose }: { src: string; alt: string; onClose:
             type="button"
             title={t("markdown.resetImage", { defaultValue: "重置" })}
             aria-label={t("markdown.resetImage", { defaultValue: "重置" })}
+            onMouseDown={(event) => event.stopPropagation()}
             onClick={reset}
             className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-zinc-400 cursor-pointer"
           >↺</button>
           <button
             type="button"
             autoFocus
-            onClick={onClose}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={closePreview}
             aria-label={t("markdown.closeImagePreview", { defaultValue: "关闭图片预览" })}
             className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-zinc-400 cursor-pointer"
           >×</button>
         </div>
       </div>
       <img
+        ref={imgRef}
         src={src}
         alt={alt}
         draggable={false}
-        className="absolute rounded-lg select-none"
+        className="absolute rounded-lg shadow-2xl select-none"
+        onLoad={(event) => {
+          const el = event.currentTarget;
+          if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+            setNaturalSize({ width: el.naturalWidth, height: el.naturalHeight });
+          }
+        }}
         onMouseDown={(event) => {
           if (event.button !== 0) return;
+          pointerDownOnImageRef.current = true;
           event.preventDefault();
           event.stopPropagation();
           dragRef.current = { startX: event.clientX, startY: event.clientY, x: view.x, y: view.y };
           setDragging(true);
         }}
-        onDoubleClick={(event) => { event.stopPropagation(); reset(); }}
+        onClick={(event) => {
+          pointerDownOnImageRef.current = false;
+          event.stopPropagation();
+        }}
+        onDoubleClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          reset();
+        }}
         style={{
-          width: "90vw", height: "80vh", objectFit: "contain", top: "50%", left: "50%",
+          ...(imageBox
+            ? { width: `${imageBox.width}px`, height: `${imageBox.height}px`, maxWidth: "none", maxHeight: "none" }
+            : { maxWidth: "90vw", maxHeight: "90vh" }),
+          objectFit: "contain",
+          imageRendering: "auto",
+          top: "50%",
+          left: "50%",
           transform: `translate(calc(-50% + ${view.x}px), calc(-50% + ${view.y}px)) scale(${view.scale})`,
-          transformOrigin: "center center", cursor: dragging ? "grabbing" : "grab",
+          transformOrigin: "center center",
+          cursor: dragging ? "grabbing" : view.scale > 1 ? "grab" : "zoom-in",
         }}
       />
     </dialog>,
@@ -130,6 +263,7 @@ function MarkdownImage({
 }: React.ComponentProps<"img"> & { src?: string; imageBaseDir?: string }) {
   const [resolvedSrc, setResolvedSrc] = useState(src ?? "");
   const [expanded, setExpanded] = useState(false);
+  const [initialNaturalSize, setInitialNaturalSize] = useState<ImageDimensions | null>(null);
   const { t } = useTranslation();
 
   useEffect(() => {
@@ -146,6 +280,16 @@ function MarkdownImage({
     };
   }, [src, imageBaseDir]);
 
+  const openPreview = (element: HTMLImageElement) => {
+    if (!resolvedSrc) return;
+    if (element.naturalWidth > 0 && element.naturalHeight > 0) {
+      setInitialNaturalSize({ width: element.naturalWidth, height: element.naturalHeight });
+    } else {
+      setInitialNaturalSize(null);
+    }
+    setExpanded(true);
+  };
+
   return <>
     <img
       {...props}
@@ -154,21 +298,33 @@ function MarkdownImage({
       role="button"
       tabIndex={0}
       title={t("markdown.enlargeImage", { defaultValue: "双击放大图片" })}
+      className={[props.className, "electron-no-drag"].filter(Boolean).join(" ")}
       style={{ ...props.style, cursor: "zoom-in" }}
+      onMouseDown={(event) => {
+        props.onMouseDown?.(event);
+        event.stopPropagation();
+      }}
       onDoubleClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (resolvedSrc) setExpanded(true);
+        openPreview(event.currentTarget);
       }}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           event.stopPropagation();
-          if (resolvedSrc) setExpanded(true);
+          openPreview(event.currentTarget);
         }
       }}
     />
-    {expanded && <ImageViewer src={resolvedSrc} alt={alt ?? ""} onClose={() => setExpanded(false)} />}
+    {expanded && (
+      <ImageViewer
+        src={resolvedSrc}
+        alt={alt ?? ""}
+        initialNaturalSize={initialNaturalSize}
+        onClose={() => setExpanded(false)}
+      />
+    )}
   </>;
 }
 

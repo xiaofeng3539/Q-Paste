@@ -54,6 +54,11 @@ import {
 import { NotepadOpenPanel } from "./NotepadOpenPanel";
 import { Tile } from "./Tile";
 import { useTileAutoSize } from '../features/windows/useTileAutoSize';
+import {
+  FLORAL_BACK_PRIORITY,
+  installFloralBackListeners,
+  useFloralBackHandler,
+} from "../features/navigation/backNavigation";
 
 type OpenMode = "new" | "open";
 type NotePadStatus = "empty" | "opened" | "saved" | "dirty" | "saveFailed" | "copied";
@@ -95,7 +100,7 @@ const surfaceResizeHandles: Array<{
 function isTileControlDoubleClickTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLElement &&
-    Boolean(target.closest('button,input,textarea,select,a,[data-surface-resize-handle="true"]'))
+    Boolean(target.closest('button,input,textarea,select,a,img,dialog,[data-surface-resize-handle="true"]'))
   );
 }
 
@@ -273,6 +278,14 @@ export function NotePad({
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    installFloralBackListeners();
+  }, []);
+
+  useFloralBackHandler(surfaceMode === "pad" && mode === "open", () => {
+    setMode("new");
+  }, FLORAL_BACK_PRIORITY.SUBVIEW);
 
   useEffect(() => {
     const unlisten = listen<{

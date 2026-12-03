@@ -11,6 +11,17 @@ export interface OcrRegion {
   height: number
 }
 
+type Point = { x: number; y: number }
+export function getOcrSelectionRegion(start: Point, end: Point,
+  size: { width: number; height: number }): OcrRegion {
+  const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max))
+  const x1 = clamp(start.x, size.width)
+  const x2 = clamp(end.x, size.width)
+  const y1 = clamp(start.y, size.height)
+  const y2 = clamp(end.y, size.height)
+  return { x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x1 - x2), height: Math.abs(y1 - y2) }
+}
+
 interface OcrWorker {
   recognize: (image: Blob, options: Record<string, never>, output: { text: true; blocks: false; hocr: false; tsv: false }) => Promise<{ data: { text: string } }>
   terminate: () => Promise<unknown>

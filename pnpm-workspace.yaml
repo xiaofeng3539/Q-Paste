@@ -1,7 +1,21 @@
 packages:
   - vendor/floral-notepaper
 
+# 固定仓库内的内容寻址存储目录：不同机器/不同全局 store 配置不会触发
+# node_modules 整体 purge，也让离线复现与 CI 行为一致。
+storeDir: .pnpm-store
+
+# 依赖安装脚本决策表（pnpm 10/11+）。
+# 未列出的依赖默认禁止执行 preinstall/install/postinstall；
+# 在 strictDepBuilds 默认开启时会以 ERR_PNPM_IGNORED_BUILDS 中断安装，
+# 导致 electron 二进制、esbuild 平台包缺失，构建直接失败。
 allowBuilds:
-  electron: set this to true or false
-  esbuild: set this to true or false
-  tesseract.js: set this to true or false
+  # 下载 Electron 运行时二进制（打包与运行时测试必需）
+  electron: true
+  # 安装平台原生二进制
+  esbuild: true
+  # postinstall 仅输出 opencollective 提示
+  tesseract.js: true
+  # koffi 的原生模块由可选依赖 @koromix/koffi-<platform> 提供，
+  # install 脚本（cnoke 本地编译）不需要执行
+  koffi: false

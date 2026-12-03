@@ -62,6 +62,9 @@ interface Win32User32Api {
   GetClipboardOwner: () => number | bigint
   IsWindow: (hwnd: number | bigint) => number
   SetForegroundWindow: (hwnd: number | bigint) => number
+  SetWindowPos: (hwnd: number | bigint, insertAfter: number, x: number, y: number, width: number, height: number, flags: number) => number
+  GetWindowRect: (hwnd: number | bigint, lpRect: Int32Array) => number
+  RedrawWindow: (hwnd: number | bigint, lprcUpdate: null, hrgnUpdate: number | bigint, flags: number) => number
   GetAsyncKeyState: (vKey: number) => number
   SendInput: (cInputs: number, pInputs: Uint8Array, cbSize: number) => number
   GetWindowThreadProcessId: (hwnd: number | bigint, lpdwProcessId: Uint32Array) => number
@@ -174,6 +177,9 @@ function loadUser32(): Win32User32Api | null {
       GetClipboardOwner: user32.func('uintptr_t __stdcall GetClipboardOwner()'),
       IsWindow: user32.func('int __stdcall IsWindow(uintptr_t hwnd)'),
       SetForegroundWindow: user32.func('int __stdcall SetForegroundWindow(uintptr_t hwnd)'),
+      SetWindowPos: user32.func('int __stdcall SetWindowPos(uintptr_t hwnd, intptr_t insertAfter, int x, int y, int width, int height, uint32_t flags)'),
+      GetWindowRect: user32.func('int __stdcall GetWindowRect(uintptr_t hwnd, _Out_ int32_t* lpRect)'),
+      RedrawWindow: user32.func('int __stdcall RedrawWindow(uintptr_t hwnd, void* lprcUpdate, uintptr_t hrgnUpdate, uint32_t flags)'),
       GetAsyncKeyState: user32.func('int16_t __stdcall GetAsyncKeyState(int vKey)'),
       SendInput: user32.func('uint32_t __stdcall SendInput(uint32_t cInputs, uint8_t* pInputs, int cbSize)'),
       GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(uintptr_t hwnd, _Out_ uint32_t* lpdwProcessId)'),
@@ -277,6 +283,82 @@ export function readWindowHandle(window: BrowserWindow | null): bigint {
 
 function toBigIntHandle(value: number | bigint): bigint {
   return typeof value === 'bigint' ? value : BigInt(value || 0)
+}
+
+const nudgingWindows = new WeakSet<BrowserWindow>()
+
+export function raiseWindowsTopmost(window: BrowserWindow): boolean {
+  const api = loadUser32()
+  const hwnd = readWindowHandle(window)
+  if (!api || !hwnd) return false
+  const HWND_TOPMOST = -1
+  const SWP_NOSIZE = 0x0001
+  const SWP_NOMOVE = 0x0002
+  const SWP_NOACTIVATE = 0x0010
+  const SWP_FRAMECHANGED = 0x0020
+  const SWP_SHOWWINDOW = 0x0040
+  const handleArg = process.arch === 'ia32' ? Number(hwnd) : hwnd
+  return api.SetWindowPos(handleArg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW) !== 0
+}
+
+/**
+ * 通过物理像素微调（+1px 高度并在 32ms 后精确还原）触发 Chromium HWNDMessageHandler::OnSize
+ * 与 Viz DirectComposition 提交新帧，避免后台唤醒或旧页恢复时停在纯底色空白窗口。
+ * 使用 GetWindowRect 读取物理尺寸以绕开 125% DPI 下 Electron setBounds 的像素漂移。
+ */
+export async function nudgeWindowsCompositor(window: BrowserWindow | null): Promise<boolean> {
+  if (!window || window.isDestroyed() || !window.isVisible() || window.isMinimized() || window.isMaximized()) {
+    return false
+  }
+  if (nudgingWindows.has(window)) return false
+  const api = loadUser32()
+  const hwnd = readWindowHandle(window)
+  if (!api || !hwnd) return false
+
+  const handleArg = process.arch === 'ia32' ? Number(hwnd) : hwnd
+  const rect = new Int32Array(4)
+  if (!api.GetWindowRect(handleArg, rect)) return false
+  const w0 = rect[2] - rect[0]
+  const h0 = rect[3] - rect[1]
+  if (w0 <= 1 || h0 <= 1) return false
+
+  const SWP_NOMOVE = 0x0002
+  const SWP_NOZORDER = 0x0004
+  const SWP_NOACTIVATE = 0x0010
+  const flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+
+  nudgingWindows.add(window)
+  try {
+    if (!api.SetWindowPos(handleArg, 0, 0, 0, w0, h0 + 1, flags)) return false
+    await sleep(32)
+    if (!window.isDestroyed() && !window.isMinimized() && !window.isMaximized()) {
+      api.SetWindowPos(handleArg, 0, 0, 0, w0, h0, flags)
+    }
+    return true
+  } catch {
+    return false
+  } finally {
+    nudgingWindows.delete(window)
+  }
+}
+
+/**
+ * 强制 Windows 重绘宿主窗口及 Chromium 子渲染句柄，避免后台隐藏/休眠后弹出时停留在纯底色白屏。
+ */
+export function redrawWindowsWindow(window: BrowserWindow | null): boolean {
+  const api = loadUser32()
+  const hwnd = readWindowHandle(window)
+  if (!api || !hwnd) return false
+  const RDW_INVALIDATE = 0x0001
+  const RDW_ALLCHILDREN = 0x0080
+  const RDW_UPDATENOW = 0x0100
+  const RDW_FRAME = 0x0400
+  try {
+    const handleArg = process.arch === 'ia32' ? Number(hwnd) : hwnd
+    return api.RedrawWindow(handleArg, null, process.arch === 'ia32' ? 0 : 0n, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME) !== 0
+  } catch {
+    return false
+  }
 }
 
 /**

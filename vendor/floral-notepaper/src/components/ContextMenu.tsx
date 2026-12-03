@@ -7,6 +7,7 @@ import type { AppConfig } from "../features/settings/types";
 import { requestSurfaceAction } from "../features/windows/surfaceActions";
 import { getTileContextMenuItems } from "../features/windows/tileContextMenu";
 import { POPUP_VIEWPORT_MARGIN, useViewportPopupPosition } from "./popupPosition";
+import { FLORAL_BACK_PRIORITY, useFloralBackHandler } from "../features/navigation/backNavigation";
 
 interface MenuState {
   x: number;
@@ -117,6 +118,8 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     }, 150);
     return () => window.clearTimeout(timer);
   }, [menuClosing, menu]);
+
+  useFloralBackHandler(Boolean(menu) && !menuClosing, () => setMenuClosing(true), FLORAL_BACK_PRIORITY.CONTEXT_MENU);
 
   const dismissMenu = useCallback(() => {
     setMenuClosing(true);

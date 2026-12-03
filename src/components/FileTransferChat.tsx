@@ -9,6 +9,7 @@ import { Plus, Maximize2, Minimize2, ExternalLink, Folder, RotateCcw, Image as I
 import { useDialog } from './DialogProvider'
 import { tr } from '../i18n'
 import type { FtMessage, FtStatus } from '../types'
+import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 
 interface FileTransferChatProps {
   status: FtStatus | null
@@ -29,6 +30,19 @@ function ftFileUrl(p: string): string {
   if (p.startsWith('ft-file:')) return p
   const segments = p.replace(/\\/g, '/').replace(/^\//, '').split('/')
   return `ft-file:///${segments.map(encodeURIComponent).join('/')}`
+}
+
+function safeDecodeFileName(content: string): string {
+  const raw = String(content || '')
+  if (raw.includes('name=')) {
+    const encoded = raw.split('name=')[1] ?? ''
+    try {
+      return decodeURIComponent(encoded) || 'File Transfer'
+    } catch {
+      return encoded || 'File Transfer'
+    }
+  }
+  return raw.split(/[/\\]/).pop() || 'File Transfer'
 }
 
 const URL_REGEX = /((https?:\/\/|www\.)[^\s<]+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,})(?:\/[^\s<]*)?)/gi
@@ -135,6 +149,9 @@ export default function FileTransferChat({ status, localIp }: FileTransferChatPr
     document.addEventListener('click', close)
     return () => document.removeEventListener('click', close)
   }, [contextMenu])
+
+  useBackHandler(showFullScreen, () => setShowFullScreen(false), BACK_PRIORITY.FULLSCREEN_EDITOR)
+  useBackHandler(Boolean(contextMenu), () => setContextMenu(null), BACK_PRIORITY.POPOVER_MENU)
 
   const send = () => {
     if (!input.trim()) return
@@ -376,9 +393,7 @@ export default function FileTransferChat({ status, localIp }: FileTransferChatPr
                       <div className="font-mono text-xs font-bold whitespace-nowrap overflow-hidden text-ellipsis max-w-[220px]">
                         {m._preparing
                           ? m._fileName
-                          : m.content.includes('name=')
-                            ? decodeURIComponent(m.content.split('name=')[1])
-                            : m.content.split(/[/\\]/).pop() || 'File Transfer'}
+                          : safeDecodeFileName(m.content)}
                       </div>
                       {!m._preparing && (
                         <div className="text-[10px] opacity-70">

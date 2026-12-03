@@ -8,11 +8,12 @@ import { htmlToText, trimHistory, type HistoryItemInput, type HistoryInsertResul
 import { runDatabaseTask } from './database-client'
 import { listenForClipboardChanges, readClipboardSnapshot, writeClipboardFiles, writeClipboardImage } from './system-clipboard'
 import log from 'electron-log'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { SyncEngine } from '../src/main/sync/SyncEngine'
-import { WebDavService, verifyWebDav } from '../src/main/sync/WebDavService'
-import type { ClipboardSyncItem, ClipboardSyncType, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
+import { verifyWebDav } from '../src/main/sync/WebDavService'
+import type { CloudBackupResult, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
 import { FileTransferServer, getAvailableIps, guessMime, FILE_TRANSFER_DEFAULT_PORT, type FtStatus } from './file-transfer/server'
+import { ensureWindowContentMounted, pinFileTransferPopupWindow, refreshWindowSurface, waitForWindowContentReady } from './file-transfer/popup-topmost'
 import { ensureStorageLayout, getStorageLayout, type StorageLayout } from '../src/main/storage-layout'
 import { prepareStorageRoot, stageStorageMigration, writeJsonFile, writeStorageRootPointer } from '../src/main/storage-migration'
 import { cleanupStaleTempFiles } from '../src/main/temp-cleanup'
@@ -21,9 +22,11 @@ import { persistClipboardCapture, type ClipboardCapture } from '../src/main/clip
 import { FloralNotesStore, replaceFile as replaceFloralFile, type FloralNoteMetadata } from './floral/notes-store'
 import { copyExistingFloralData, FloralMigrationGate } from './floral/data-migration'
 import { findFloralSurfaceWindow, registerFloralSurfaceMode, fitFloralTileBounds, installFloralNativeDrag } from './floral/surface-window'
+import { createImagePreviewWindowController } from './floral/image-preview-window'
 import { broadcastFloralEvent } from './floral/event-broadcast'
 import { toFloralUpdateState, type HostUpdateStatus } from './floral/host-update'
-import { captureExternalForegroundWindow, captureForegroundSourceApp, pasteToPreviousWindow } from './direct-paste'
+import { captureExternalForegroundWindow, captureForegroundSourceApp, nudgeWindowsCompositor, pasteToPreviousWindow, raiseWindowsTopmost } from './direct-paste'
+import { resolveBackNavigationChannel } from './back-navigation'
 import { parseImageDataUrl, saveClipboardToFloralStore } from './floral/clipboard-bridge'
 
 interface StoredItem {
@@ -56,6 +59,10 @@ const pendingInstallReports = new Map<string, Map<number, (ready: boolean) => vo
 protocol.registerSchemesAsPrivileged([
   { scheme: 'ft-file', privileges: { stream: true, supportFetchAPI: true, bypassCSP: true } },
 ])
+if (process.platform === 'win32') {
+  // 禁用 Windows 原生遮挡暂停绘制，防止长期隐藏在托盘/锁屏后无焦点弹出时停留在纯底色白屏。
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+}
 let db: NativeDatabase | null = null
 let dbPath = ''
 let configPath = ''
@@ -63,6 +70,9 @@ let storageLayout: StorageLayout | null = null
 let floralStore: FloralNotesStore | null = null
 let floralDataRoot = ''
 const floralSurfaceWindows = new Map<string, BrowserWindow>()
+const floralImagePreviewController = createImagePreviewWindowController({
+  raiseTopmost: (win) => process.platform === 'win32' && raiseWindowsTopmost(win as BrowserWindow),
+})
 let floralNoteShortcut = ''
 let clipboardTimer: ReturnType<typeof setInterval> | null = null
 const pendingOversizeCaptures: Array<{ content: string; kb: number }> = []
@@ -108,15 +118,11 @@ interface AppConfig {
   cloudSyncUsername?: string
   cloudSyncPassword?: string
   cloudSyncBasePath?: string
-  cloudSyncIntervalSecs?: number
   cloudSyncDeviceId?: string
   /** 云端快照内容哈希：数据无变化时跳过重复上传 */
-  cloudSnapshotHash?: string
   /** 首次启用后的全量上传是否已完成（存量历史上云，一次即可） */
-  cloudSyncFullPushDone?: boolean
   /** 局域网文件传输（手机 ↔ PC）：服务配置 */
   fileTransferEnabled?: boolean
-  fileTransferTrustedDevices?: string[]
   fileTransferPort?: number
   fileTransferPath?: string
   /** 绑定的网卡 IP（空 = 全部接口 0.0.0.0） */
@@ -609,7 +615,6 @@ function recordClipboardCapture(capture: ClipboardCapture): void {
       insertItemDbWithRetry,
       (item) => {
         mainWindow?.webContents.send('clipboard-changed', item)
-        void pushCaptureToCloud(item)
       },
     )
   }).catch((error) => log.error('Clipboard capture persistence failed:', error)).finally(releaseImage)
@@ -965,6 +970,9 @@ function restoreMainWindowDefaultSize(): void {
   })
 }
 
+let mainWindowReadyPromise: Promise<void> = Promise.resolve()
+let mainWindowReadySettled = false
+
 function createWindow(): void {
   // 「启动后最小化到系统托盘」：开启时窗口驻留托盘不弹出，关闭时正常显示并前置
   const startMinimizedToTray = config.startMinimized === true
@@ -981,13 +989,24 @@ function createWindow(): void {
       ? (nativeTheme.shouldUseDarkColors ? '#09090b' : '#fafafa')
       : '#00000000',
     title: 'Q-Paste',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
+  })
+  const createdWindow = mainWindow
+  installBackNavigationGuard(createdWindow)
+  mainWindowReadySettled = false
+  let resolveReadyToShow!: () => void
+  mainWindowReadyPromise = new Promise<void>((resolve) => {
+    resolveReadyToShow = () => {
+      if (mainWindow === createdWindow) mainWindowReadySettled = true
+      resolve()
+    }
   })
 
   if (process.platform === 'win32') {
@@ -995,7 +1014,7 @@ function createWindow(): void {
     mainWindow.hookWindowMessage(0x00a3, (wParam) => {
       if (wParam.readUInt32LE(0) !== 2) return // WM_NCLBUTTONDBLCLK / HTCAPTION
       const window = mainWindow
-      if (!window || window.isDestroyed()) return
+      if (!window || window.isDestroyed() || floralImagePreviewController.isActive(window)) return
       let restored = false
       const restore = () => {
         if (restored) return
@@ -1011,15 +1030,14 @@ function createWindow(): void {
   }
 
   if (resolveAppMode(config.activeMode) === 'floral') {
-    void mainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'floral', 'index.html'))
-  } else if (process.env.VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL)
+    void loadMainModePage(mainWindow, 'floral')
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
+    void loadMainModePage(mainWindow, 'clipboard')
   }
 
   // 加载完成后：未开启启动最小化 → 显示、激活并前置；已开启 → 驻留托盘不弹出
   mainWindow.once('ready-to-show', () => {
+    resolveReadyToShow()
     if (dbIntegrityIssue) mainWindow?.webContents.send('db:integrity-issue', true)
     if (startMinimizedToTray) return
     mainWindow?.show()
@@ -1030,10 +1048,25 @@ function createWindow(): void {
   mainWindow.on('maximize', () => mainWindow?.webContents.send('window:maximize-changed', true))
   mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window:maximize-changed', false))
 
-  mainWindow.on('show', () => setClipboardPollRate(500))
+  const refreshMainWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    refreshWindowSurface(mainWindow, (win) => nudgeWindowsCompositor(win as BrowserWindow))
+  }
+  mainWindow.on('show', () => {
+    setClipboardPollRate(500)
+    refreshMainWindow()
+  })
+  mainWindow.on('restore', () => refreshMainWindow())
   mainWindow.on('hide', () => setClipboardPollRate(1500))
   mainWindow.on('blur', () => {
     setTimeout(() => rememberPreviousForegroundWindow(), 60)
+  })
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    log.error('[Q-Paste] Renderer process gone:', details)
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return
+    void loadMainModePage(mainWindow, resolveAppMode(config.activeMode)).catch((error) => {
+      log.error('[Q-Paste] Failed to reload renderer after crash:', error)
+    })
   })
 
   // Hide to tray instead of closing (Windows/Linux)；macOS 关窗即退出，由 activate 重建
@@ -1045,6 +1078,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('closed', () => {
+    resolveReadyToShow()
     if (clipboardMonitoring) stopClipboardMonitor()
     mainWindow = null
   })
@@ -1052,18 +1086,72 @@ function createWindow(): void {
 
 // ── IPC handlers ──
 
+// 两种模式共用同一个窗口、靠 loadFile 整页重载，历史里会留下上一次模式的页面。
+// 鼠标侧键（XButton1）在 Windows 上会直接触发 Chromium 的后退导航，于是从花笺
+// 一路退回 Q-Paste 主界面，丢失花笺当前状态。这里清空跨模式历史，并把后退
+// 事件交回渲染层，由花笺自己决定“上一级”是什么。
+const backNotifiedAt = new WeakMap<BrowserWindow, number>()
+
+function isModePageUrl(url: string): boolean {
+  if (!url.startsWith('file://')) return false
+  const pathname = decodeURIComponent(url.split(/[?#]/)[0] ?? '')
+  return /\/dist\/(?:index\.html|floral\/index\.html)$/i.test(pathname)
+}
+
+function resetModeNavigationHistory(window: BrowserWindow): void {
+  if (window.isDestroyed()) return
+  try {
+    window.webContents.navigationHistory.clear()
+  } catch (error) {
+    log.warn('[Q-Paste] Failed to clear navigation history:', error)
+  }
+}
+
+function notifyRendererBack(window: BrowserWindow): void {
+  if (window.isDestroyed()) return
+  // app-command 与 will-navigate 可能对同一次按键各触发一次，合并为一次后退。
+  const now = Date.now()
+  const last = backNotifiedAt.get(window) ?? 0
+  if (now - last < 150) return
+  backNotifiedAt.set(window, now)
+  const channel = resolveBackNavigationChannel(window.webContents.getURL())
+  window.webContents.send(channel, null)
+}
+
+function installBackNavigationGuard(window: BrowserWindow): void {
+  window.on('app-command', (event, command) => {
+    if (command !== 'browser-backward' && command !== 'browser-forward') return
+    event.preventDefault()
+    setImmediate(() => resetModeNavigationHistory(window))
+    if (command === 'browser-backward') notifyRendererBack(window)
+  })
+  // 兜底：即使仍发起了跨文档导航，也不允许离开当前模式页面。
+  window.webContents.on('will-navigate', (event, url) => {
+    const current = window.webContents.getURL()
+    if (!isModePageUrl(url) || !isModePageUrl(current)) return
+    event.preventDefault()
+    setImmediate(() => resetModeNavigationHistory(window))
+    if (url !== current) notifyRendererBack(window)
+  })
+}
+
+async function loadMainModePage(window: BrowserWindow, mode: AppMode): Promise<void> {
+  if (mode === 'floral') {
+    await window.loadFile(path.join(app.getAppPath(), 'dist', 'floral', 'index.html'))
+  } else if (process.env.VITE_DEV_SERVER_URL) {
+    await window.loadURL(process.env.VITE_DEV_SERVER_URL)
+  } else {
+    await window.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'))
+  }
+  resetModeNavigationHistory(window)
+}
+
 async function switchAppMode(window: BrowserWindow, requestedMode: unknown, requestedDeleteShortcut?: unknown) {
   const mode = resolveAppMode(requestedMode)
   if (requestedMode !== mode) return { success: false, error: 'invalid-mode' }
   const previousMode = resolveAppMode(config.activeMode)
   try {
-    if (mode === 'floral') {
-      await window.loadFile(path.join(app.getAppPath(), 'dist', 'floral', 'index.html'))
-    } else if (process.env.VITE_DEV_SERVER_URL) {
-      await window.loadURL(process.env.VITE_DEV_SERVER_URL)
-    } else {
-      await window.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'))
-    }
+    await loadMainModePage(window, mode)
     if (mode === 'floral' && typeof requestedDeleteShortcut === 'string' && requestedDeleteShortcut.trim()) {
       config.qPasteDeleteShortcut = requestedDeleteShortcut.trim()
     }
@@ -1073,9 +1161,7 @@ async function switchAppMode(window: BrowserWindow, requestedMode: unknown, requ
   } catch (error) {
     log.error('Failed to switch application mode:', error)
     try {
-      if (previousMode === 'floral') await window.loadFile(path.join(app.getAppPath(), 'dist', 'floral', 'index.html'))
-      else if (process.env.VITE_DEV_SERVER_URL) await window.loadURL(process.env.VITE_DEV_SERVER_URL)
-      else await window.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'))
+      await loadMainModePage(window, previousMode)
     } catch (rollbackError) {
       log.error('Failed to restore previous application mode:', rollbackError)
     }
@@ -1132,6 +1218,7 @@ function openFloralSurface(kind: 'notepad' | 'tile', noteId?: string, bounds?: {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   })
   floralSurfaceWindows.set(key, child)
+  installBackNavigationGuard(child)
   if (process.platform === 'win32') {
     installFloralNativeDrag(
       child,
@@ -1160,7 +1247,7 @@ function openFloralSurface(kind: 'notepad' | 'tile', noteId?: string, bounds?: {
   })
   void child.loadFile(path.join(app.getAppPath(), 'dist', 'floral', 'index.html'), {
     query: { view: kind, ...(noteId ? { noteId } : {}) },
-  })
+  }).then(() => resetModeNavigationHistory(child)).catch(() => {})
   return key
 }
 
@@ -1497,7 +1584,10 @@ ipcMain.handle('floral:window', (event, method: string, ...args: any[]) => {
     case 'show': targetWindow.show(); return
     case 'hide': targetWindow.hide(); return
     case 'close': targetWindow.close(); return
-    case 'minimize': targetWindow.minimize(); return
+    case 'minimize':
+      if (floralImagePreviewController.isActive(targetWindow)) return
+      targetWindow.minimize()
+      return
     case 'toggleMaximize': targetWindow.isMaximized() ? targetWindow.unmaximize() : targetWindow.maximize(); return
     case 'restoreDefaultSize':
       if (targetWindow !== mainWindow) throw new Error('Only the main window can restore its default size')
@@ -1505,6 +1595,7 @@ ipcMain.handle('floral:window', (event, method: string, ...args: any[]) => {
     case 'isMaximized': return targetWindow.isMaximized()
     case 'focus': targetWindow.focus(); return
     case 'setAlwaysOnTop': targetWindow.setAlwaysOnTop(Boolean(args[0])); return
+    case 'setImagePreviewActive': floralImagePreviewController.setActive(targetWindow, Boolean(args[0])); return
     case 'setSurfaceMode':
       registerFloralSurfaceMode(floralSurfaceWindows, event.sender, args[0], String(args[1] ?? '')); return
     case 'getWorkArea': return screen.getDisplayMatching(bounds).workArea
@@ -1648,7 +1739,6 @@ ipcMain.handle('db:insert-item', async (_event, item: { type: string; content: s
   const inserted = await insertItemDbWithRetry(item)
   // 本地捕获推送到云端；云端拉取的记录（source='sync'）不回推，避免设备间回声
   if (inserted?.id && item.source !== 'sync') {
-    void pushCaptureToCloud({ ...item, id: inserted.id })
   }
   return inserted
 })
@@ -2189,7 +2279,7 @@ ipcMain.handle('clipboard:save-to-floral', async (_event, payload: {
   }
 })
 
-// ── 云端同步（WebDAV，多设备）：引擎在 src/main/sync，这里负责桥接本地存储 ──
+// ── WebDAV 手动备份与恢复 ──
 
 const syncEngine = new SyncEngine()
 
@@ -2201,32 +2291,13 @@ function cloudSyncConfigFromLocal() {
     password: getStoredWebDavPassword(),
     basePath: config.cloudSyncBasePath || 'qpaste-sync',
     deviceId: config.cloudSyncDeviceId || '',
-    intervalSecs: config.cloudSyncIntervalSecs ?? 120,
+    intervalSecs: 0,
   }
-}
-
-/** epoch ms → 本地 'YYYY-MM-DD HH:mm:ss'（与 nowLocal 同格式） */
-function epochToLocal(ms: number): string {
-  const d = new Date(ms)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 function localDateToMs(local: string): number {
   const ms = new Date(local.replace(' ', 'T')).getTime()
   return Number.isFinite(ms) ? ms : Date.now()
-}
-
-function dbTypeOfSyncType(t: ClipboardSyncType): string {
-  if (t === 'link') return 'url'
-  if (t === 'rich_text') return 'html'
-  return t
-}
-
-function syncTypeOfDbType(t: string): ClipboardSyncType {
-  if (t === 'url') return 'link'
-  if (t === 'html') return 'rich_text'
-  return t as ClipboardSyncType
 }
 
 /** WebDAV 密码经 safeStorage（Windows DPAPI）加密落盘；兼容历史明文并自动升级为密文 */
@@ -2250,60 +2321,6 @@ function getStoredWebDavPassword(): string {
   }
 }
 
-/** 收集本地全部历史为云同步条目（图片转 dataURL；富文本拆 纯文本+HTML；文件类型跳过） */
-async function collectLocalForSync(): Promise<ClipboardSyncItem[]> {
-  if (!db) throw new Error('History database is not available')
-  activeDatabaseExports++
-  let rows
-  try { rows = await runDatabaseTask({ kind: 'sync-export', layout: getStorageLayoutOrThrow() }) }
-  finally {
-    activeDatabaseExports--
-    if (!activeDatabaseExports && orphanCleanupPending) cleanupOrphanImages()
-  }
-  return rows.map((row) => {
-    const type = syncTypeOfDbType(row.type)
-    const content = type === 'rich_text' ? htmlToText(row.content) : row.content
-    const hash = createHash('sha256').update(content, 'utf8').digest('hex')
-    const createdAt = localDateToMs(row.createdAt)
-    return { id: type + ':' + hash, type, content, html: type === 'rich_text' ? row.content : null,
-      hash, preview: row.preview || [...content].slice(0, 100).join(''),
-      createdAt, updatedAt: createdAt, deviceId: config.cloudSyncDeviceId ?? '', deletedAt: 0 }
-  })
-}
-
-async function uploadCloudSnapshot(): Promise<void> {
-  if (!syncEngine.isEnabled()) return
-  if (!db) throw new Error('数据库未就绪')
-  activeDatabaseExports++
-  const { payload, hash } = await runDatabaseTask({ kind: 'backup-json', layout: getStorageLayoutOrThrow(),
-    version: app.getVersion(), previousHash: config.cloudSnapshotHash }).finally(() => {
-    activeDatabaseExports--
-    if (!activeDatabaseExports && orphanCleanupPending) cleanupOrphanImages()
-  })
-  if (payload === null) {
-    console.log('[Q-Paste] 云端快照无变化，跳过上传')
-    return
-  }
-  await syncEngine.uploadFile('backup/qpaste-backup.json', Buffer.from(payload, 'utf-8'))
-  config.cloudSnapshotHash = hash
-  saveConfig()
-  console.log('[Q-Paste] 云端快照已更新: backup/qpaste-backup.json')
-}
-
-async function runCloudSyncCycle(): Promise<CloudSyncStatus> {
-  if (!syncEngine.isEnabled()) throw new Error('cloud sync not enabled')
-  if (config.cloudSyncFullPushDone !== true) {
-    await syncEngine.pullChanges(0) // 先吸收远端已有数据（按内容去重合并）
-    const items = await collectLocalForSync()
-    const pushed = await syncEngine.pushAll(items)
-    config.cloudSyncFullPushDone = true
-    saveConfig()
-    console.log(`[Q-Paste] 云同步初始全量上传完成: ${pushed} 条`)
-  }
-  await uploadCloudSnapshot()
-  return syncEngine.status
-}
-
 /** 应用配置 → 引擎（首次自动生成并持久化 deviceId） */
 async function applyCloudSyncConfig(): Promise<CloudSyncStatus> {
   const cfg = cloudSyncConfigFromLocal()
@@ -2313,79 +2330,20 @@ async function applyCloudSyncConfig(): Promise<CloudSyncStatus> {
     saveConfig()
   }
   const statePath = getStorageLayoutOrThrow().syncStatePath
-  await syncEngine.init(cfg, statePath)
+  await syncEngine.init(cfg, statePath, true)
   return syncEngine.status
-}
-
-/** 本地捕获 → 推送到云端（图片读盘转 dataURL；富文本拆成 纯文本 + HTML） */
-async function pushCaptureToCloud(item: { id: number; type: string; content: string; preview: string; createdAt: string; isSensitive?: boolean }): Promise<void> {
-  if (!syncEngine.isEnabled() || item.isSensitive || item.type === 'files') return
-  try {
-    const type = syncTypeOfDbType(item.type)
-    let content = item.content
-    let html: string | null = null
-    if (type === 'rich_text') {
-      html = item.content
-      content = htmlToText(item.content)
-    } else if (type === 'image') {
-      content = await runDatabaseTask({ kind: 'content', layout: getStorageLayoutOrThrow(), id: item.id })
-    }
-    if (!content) return
-
-    const entry: ClipboardSyncItem = {
-      id: '',
-      type,
-      content,
-      html,
-      hash: '',
-      preview: item.preview || [...content].slice(0, 200).join(''),
-      createdAt: localDateToMs(item.createdAt),
-      updatedAt: Date.now(),
-      deviceId: '',
-      deletedAt: 0,
-    }
-    await syncEngine.pushItem(entry)
-  } catch (err) {
-    // 推送失败不阻断本地功能；引擎 status.lastError 已记录，供设置页展示
-    console.error('[Q-Paste] 云同步推送失败:', err)
-  }
-}
-
-/** 云端拉取 → 入库并经 cloud-sync:pulled 事件通知渲染层 */
-syncEngine.onPulled = async (items) => {
-  if (storageMigrationInProgress || !db) throw new Error('数据库未就绪')
-  const records = items.flatMap((item) => {
-    if (item.deletedAt > 0) return []
-    const type = dbTypeOfSyncType(item.type)
-    const content = item.type === 'rich_text' ? item.html ?? item.content : item.content
-    if (!content) return []
-    const preview = item.preview || (type === 'image' ? '图片' : content.slice(0, 100))
-    const charCount = type === 'image' ? 0 : type === 'html' ? htmlToText(content).length : content.length
-    return [{ type, content, preview, charCount, storageSize: Buffer.byteLength(content, 'utf8'),
-      createdAt: epochToLocal(item.createdAt > 0 ? item.createdAt : item.updatedAt),
-      receipt: JSON.stringify([item.id, item.updatedAt, item.deletedAt]) }]
-  })
-  if (!records.length) return
-  activeDatabaseExports++
-  try {
-    const payload = await runDatabaseTask({ kind: 'sync-import', layout: getStorageLayoutOrThrow(), items: records, maxRecords: config.maxRecords })
-    if (payload.length > 0) mainWindow?.webContents.send('cloud-sync:pulled', payload)
-  } finally {
-    activeDatabaseExports--
-    if (!activeDatabaseExports && orphanCleanupPending) cleanupOrphanImages()
-  }
 }
 
 ipcMain.handle('cloud-sync:get-config', () => cloudSyncConfigFromLocal())
 ipcMain.handle('cloud-sync:get-status', (): CloudSyncStatus => syncEngine.status)
 
-/** 开关唯一入口：开启 = 先 verify 再持久化并启动定时同步；关闭 = 停定时器并持久化 */
-const webdavService = new WebDavService(syncEngine)
-ipcMain.handle('webdav:toggle', async (_event, cfg: { webdavUrl?: string; username?: string; password?: string; basePath?: string; intervalSecs?: number }, state: boolean): Promise<WebDavToggleResult> => {
+/** 开启前验证 WebDAV 连接，关闭时停用备份访问。 */
+ipcMain.handle('webdav:toggle', async (_event, cfg: { webdavUrl?: string; username?: string; password?: string; basePath?: string }, state: boolean): Promise<WebDavToggleResult> => {
+  if (cloudBackupBusy) return { ok: false, message: '正在传输云端备份' }
   if (!state) {
     config.cloudSyncEnabled = false
     saveConfig()
-    await applyCloudSyncConfig().catch(() => {}) // 引擎以 enabled=false 重建，停掉定时拉取
+    await applyCloudSyncConfig().catch(() => {})
     return { ok: true }
   }
 
@@ -2394,7 +2352,6 @@ ipcMain.handle('webdav:toggle', async (_event, cfg: { webdavUrl?: string; userna
     username: cfg.username ?? config.cloudSyncUsername ?? '',
     password: cfg.password ?? getStoredWebDavPassword(),
     basePath: cfg.basePath || config.cloudSyncBasePath || 'qpaste-sync',
-    intervalSecs: cfg.intervalSecs ?? config.cloudSyncIntervalSecs ?? 120,
   }
 
   // 鉴权失败 / 网络断开 / 服务器异常：不落盘、不启动，把归因交还 UI
@@ -2403,25 +2360,14 @@ ipcMain.handle('webdav:toggle', async (_event, cfg: { webdavUrl?: string; userna
     return { ok: false, reason: verdict.reason, message: verdict.message }
   }
 
-  if (config.cloudSyncUrl !== candidate.webdavUrl || config.cloudSyncBasePath !== candidate.basePath ||
-      config.cloudSyncUsername !== candidate.username) {
-    config.cloudSyncFullPushDone = false
-    config.cloudSnapshotHash = ''
-  }
   config.cloudSyncEnabled = true
   config.cloudSyncUrl = candidate.webdavUrl
   config.cloudSyncUsername = candidate.username
   setStoredWebDavPassword(candidate.password)
   config.cloudSyncBasePath = candidate.basePath
-  config.cloudSyncIntervalSecs = candidate.intervalSecs
   saveConfig()
   try {
     const status = await applyCloudSyncConfig()
-    // 首次启用：后台执行「拉远端全量 + 本地存量全量上传」，不阻塞开关反馈
-    if (config.cloudSyncFullPushDone !== true) {
-      void runCloudSyncCycle()
-        .catch((err: any) => console.error('[Q-Paste] 初始全量同步失败:', err))
-    }
     return { ok: true, status }
   } catch (err: any) {
     config.cloudSyncEnabled = false
@@ -2431,26 +2377,41 @@ ipcMain.handle('webdav:toggle', async (_event, cfg: { webdavUrl?: string; userna
   }
 })
 
-ipcMain.handle('cloud-sync:sync-now', async (): Promise<{ ok: boolean; error?: string; status: CloudSyncStatus }> => {
-  if (!syncEngine.isEnabled()) {
-    return { ok: false, error: 'cloud sync not enabled', status: syncEngine.status }
-  }
+const cloudBackupPath = 'backup/qpaste-backup.json'
+let cloudBackupBusy = false
+
+async function transferCloudBackup(action: 'upload' | 'download'): Promise<CloudBackupResult> {
+  if (cloudBackupBusy) return { ok: false, error: '正在传输云端备份' }
+  if (storageMigrationInProgress || !db) return { ok: false, error: '数据库未就绪' }
+  if (!syncEngine.isEnabled()) return { ok: false, error: '请先连接 WebDAV' }
+
+  cloudBackupBusy = true
+  activeDatabaseExports++
   try {
-    // 未完成存量全量上传时，「立即同步」先补全量再增量拉取
-    if (config.cloudSyncFullPushDone !== true) {
-      await syncEngine.pullChanges(0)
-      const pushed = await syncEngine.pushAll(await collectLocalForSync())
-      config.cloudSyncFullPushDone = true
-      saveConfig()
-      console.log(`[Q-Paste] 云同步初始全量上传完成: ${pushed} 条`)
+    const layout = getStorageLayoutOrThrow()
+    if (action === 'upload') {
+      await flushHistory()
+      const { payload, count } = await runDatabaseTask({ kind: 'backup-json', layout, version: app.getVersion(), cloud: true })
+      if (payload === null || count === undefined) throw new Error('无法生成云端备份')
+      await syncEngine.uploadFile(cloudBackupPath, Buffer.from(payload, 'utf8'))
+      return { ok: true, count, duplicates: 0, skipped: 0 }
     }
-    const status = await webdavService.sync()
-    await uploadCloudSnapshot().catch((err) => console.error('[Q-Paste] 快照上传失败:', err))
-    return { ok: true, status }
-  } catch (err: any) {
-    return { ok: false, error: err?.message ?? String(err), status: syncEngine.status }
+
+    const payload = await syncEngine.downloadFile(cloudBackupPath)
+    if (payload === null) return { ok: false, missing: true }
+    const summary = await runDatabaseTask({ kind: 'import-json', layout, payload })
+    return { ok: true, ...summary }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    cloudBackupBusy = false
+    activeDatabaseExports--
+    if (!activeDatabaseExports && orphanCleanupPending) cleanupOrphanImages()
   }
-})
+}
+
+ipcMain.handle('cloud-sync:upload-records', () => transferCloudBackup('upload'))
+ipcMain.handle('cloud-sync:download-records', () => transferCloudBackup('download'))
 
 // ── 局域网文件传输（手机 ↔ PC，1:1 移植自 Tiez file_transfer）──
 
@@ -2518,10 +2479,63 @@ function queueBatchFileCopy(p: string): void {
 }
 
 let fileTransferPageRequested = false
+let openingFileTransferPromise: Promise<void> | null = null
+let reopenFileTransferQueued = false
+let fileTransferHealthCheckPromise: Promise<void> | null = null
 
-async function openFileTransferPage(): Promise<void> {
-  if (isQuitting || fileTransferPageRequested) return
+function canFastRaiseFileTransferWindow(window: BrowserWindow | null): window is BrowserWindow {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return false
+  if (resolveAppMode(config.activeMode) === 'floral') return false
+  if (!mainWindowReadySettled) return false
+  if (window.webContents.isLoading()) return false
+  if (window.webContents.isCrashed()) return false
+  const url = window.webContents.getURL()
+  if (!url || url === 'about:blank') return false
+  return true
+}
+
+function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
+  if (isQuitting || window.isDestroyed() || window.webContents.isDestroyed()) return
+  if (process.platform === 'win32') {
+    rememberPreviousForegroundWindow()
+    if (window.isMinimized()) window.restore()
+    if (!window.isVisible()) window.show()
+    pinFileTransferPopupWindow(window)
+    window.focus()
+    // Raise even when Windows rejects focus, including when already topmost.
+    if (!raiseWindowsTopmost(window)) window.moveTop()
+    window.flashFrame(false)
+    refreshWindowSurface(window, (win) => nudgeWindowsCompositor(win as BrowserWindow))
+  } else {
+    if (window.isMinimized()) window.restore()
+    showWindow()
+    pinFileTransferPopupWindow(window)
+    window.moveTop()
+    refreshWindowSurface(window)
+  }
+  window.webContents.send('ft:open-page')
+}
+
+function verifyFileTransferWindowHealth(window: BrowserWindow): Promise<void> {
+  if (fileTransferHealthCheckPromise) return fileTransferHealthCheckPromise
+  fileTransferHealthCheckPromise = (async () => {
+    const healthy = await ensureWindowContentMounted(window, () => loadMainModePage(window, 'clipboard'))
+    if (!healthy && !isQuitting && !window.isDestroyed() && window.isVisible() && !window.isMinimized()) {
+      raiseAndShowFileTransferWindow(window)
+    }
+  })().catch((error) => {
+    log.error('Failed to verify file transfer window health:', error)
+  }).finally(() => {
+    fileTransferHealthCheckPromise = null
+  })
+  return fileTransferHealthCheckPromise
+}
+
+async function runOpenFileTransferPage(): Promise<void> {
+  if (isQuitting) return
   fileTransferPageRequested = true
+  if (fileTransferHealthCheckPromise) await fileTransferHealthCheckPromise
+  if (isQuitting) return
   if (!mainWindow) createWindow()
   const window = mainWindow!
   if (resolveAppMode(config.activeMode) === 'floral') {
@@ -2535,30 +2549,44 @@ async function openFileTransferPage(): Promise<void> {
     fileTransferPageRequested = false
     return
   }
-  if (window.isMinimized()) window.restore()
-  showWindow()
-  window.moveTop()
-  window.webContents.send('ft:open-page')
+  await waitForWindowContentReady(window, 3000, mainWindowReadyPromise)
+  if (window.isDestroyed()) {
+    fileTransferPageRequested = false
+    return
+  }
+  await ensureWindowContentMounted(window, () => loadMainModePage(window, 'clipboard'))
+  if (window.isDestroyed()) {
+    fileTransferPageRequested = false
+    return
+  }
+  raiseAndShowFileTransferWindow(window)
+}
+
+function openFileTransferPage(): Promise<void> {
+  if (isQuitting) return Promise.resolve()
+  if (!openingFileTransferPromise && canFastRaiseFileTransferWindow(mainWindow)) {
+    fileTransferPageRequested = true
+    raiseAndShowFileTransferWindow(mainWindow)
+    return verifyFileTransferWindowHealth(mainWindow)
+  }
+  if (openingFileTransferPromise) {
+    reopenFileTransferQueued = true
+    return openingFileTransferPromise
+  }
+  openingFileTransferPromise = runOpenFileTransferPage().finally(() => {
+    openingFileTransferPromise = null
+    if (reopenFileTransferQueued && !isQuitting) {
+      reopenFileTransferQueued = false
+      void openFileTransferPage().catch((error) => {
+        fileTransferPageRequested = false
+        log.error('Failed to reopen queued file transfer page:', error)
+      })
+    }
+  })
+  return openingFileTransferPromise
 }
 
 const ftServer = new FileTransferServer({
-  deviceTrust: {
-    isTrusted: (digest: string) => config.fileTransferTrustedDevices?.includes(digest) ?? false,
-    approve: async (digest: string, address: string) => {
-      if (isQuitting) return false
-      showWindow()
-      const options: Electron.MessageBoxOptions = { type: 'question', title: '局域网文件传输',
-        message: '允许这台设备连接 Q-Paste？', detail: `设备地址 ${address}`,
-        buttons: ['允许', '拒绝'], defaultId: 1, cancelId: 1, noLink: true }
-      const response = mainWindow && !mainWindow.isDestroyed()
-        ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options)
-      if (response.response !== 0 || isQuitting) return false
-      const next = { ...config, fileTransferTrustedDevices: [digest, ...(config.fileTransferTrustedDevices ?? [])].slice(0, 32) }
-      writeJsonFile(configPath, next)
-      config = next
-      return true
-    },
-  },
   onPhoneShortcutOpen: () => {
     void openFileTransferPage().catch((error) => {
       fileTransferPageRequested = false
@@ -2798,7 +2826,8 @@ ipcMain.handle('shell:open-file', (_event, filePath: string) => {
 })
 
 ipcMain.handle('window:minimize', () => {
-  mainWindow?.minimize()
+  if (!mainWindow || floralImagePreviewController.isActive(mainWindow)) return
+  mainWindow.minimize()
 })
 
 ipcMain.handle('window:maximize', () => {
@@ -2921,6 +2950,7 @@ let storageMigrationInProgress = false
 ipcMain.handle('storage:change-path', (_event, newPath: string) => floralMigrationGate.migrate(async () => {
   const previousTransfer = ftServer.status
   if (storageMigrationInProgress) return { success: false, error: '正在迁移数据目录' }
+  if (cloudBackupBusy) return { success: false, error: '正在传输云端备份' }
   try {
     const oldLayout = getStorageLayoutOrThrow()
     const target = getStorageLayout(newPath)
@@ -2933,7 +2963,6 @@ ipcMain.handle('storage:change-path', (_event, newPath: string) => floralMigrati
     storageMigrationInProgress = true
     stopClipboardMonitor()
     stopRetentionTimer()
-    syncEngine.stopAutoSync()
     if (previousTransfer.enabled) ftServer.stop()
     await flushHistory()
     await stageStorageMigration(target, async (staged) => {
@@ -2954,7 +2983,6 @@ ipcMain.handle('storage:change-path', (_event, newPath: string) => floralMigrati
     if (storageMigrationInProgress) {
       startClipboardMonitor()
       startRetentionTimer()
-      if (syncEngine.isEnabled()) syncEngine.startAutoSync(config.cloudSyncIntervalSecs ?? 120)
       if (previousTransfer.enabled) {
         void ftServer.start(previousTransfer.port, config.fileTransferAutoClose ?? false, { host: config.fileTransferBindIp ?? '' })
           .catch((error) => log.error('无法恢复局域网传输:', error))
@@ -3021,11 +3049,22 @@ if (!gotTheLock) {
     registerGlobalShortcut()
     void getFloralStore().getConfig().then(applyFloralShortcuts).catch((error) => log.warn('Floral shortcuts unavailable:', error))
     startClipboardMonitor()
+    const repaintVisibleMainWindow = () => {
+      if (isQuitting || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return
+      refreshWindowSurface(mainWindow, (win) => nudgeWindowsCompositor(win as BrowserWindow))
+    }
     powerMonitor.on('resume', () => {
       if (isQuitting) return
       scheduleClipboardCheck()
       mainWindow?.webContents.send('ft:status-changed', ftServer.status)
-      if (syncEngine.isEnabled()) void syncEngine.pullChanges(0).catch((error) => log.warn('休眠恢复后云同步失败:', error))
+      repaintVisibleMainWindow()
+    })
+    powerMonitor.on('unlock-screen', repaintVisibleMainWindow)
+    app.on('child-process-gone', (_event, details) => {
+      if (details.type === 'GPU') {
+        log.warn('[Q-Paste] GPU process gone:', details)
+        repaintVisibleMainWindow()
+      }
     })
 
     // ft-file:// → 本地文件流（带 Range 支持，供聊天视图图片/视频预览）

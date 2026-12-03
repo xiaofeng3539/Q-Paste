@@ -9,6 +9,7 @@ import type { CloudSyncConfig, CloudSyncStatus } from '../main/sync/types'
 import type { FtDeviceInfo, FtStatus, FtSettings } from '../types'
 import FileTransferChat from './FileTransferChat'
 import { QRCodeCanvas } from 'qrcode.react'
+import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 
 type Theme = 'light' | 'dark' | 'auto'
 
@@ -294,6 +295,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
   })
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus | null>(null)
   const [cloudErr, setCloudErr] = useState('')
+  const [cloudResult, setCloudResult] = useState('')
   const [cloudBusy, setCloudBusy] = useState(false)
   /** 本地是否有配置缓存（决定开启 Toggle 时是否直接展开表单） */
   const [showCloudForm, setShowCloudForm] = useState(false)
@@ -324,21 +326,21 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
     }
     setCloudBusy(true)
     setCloudErr('')
+    setCloudResult('')
     try {
       const res = await window.electronAPI.toggleWebDav({
         webdavUrl: cloudCfg.webdavUrl,
         username: cloudCfg.username,
         password: cloudCfg.password,
         basePath: cloudCfg.basePath,
-        intervalSecs: cloudCfg.intervalSecs,
       }, v)
-      setCloudStatus(res.status ?? null)
       if (!res.ok) {
         // 鉴权失败 / 网络断开：Toggle 回弹到关闭，Toast 提示归因
         setCloudErr(res.message || cloudFailText(res.reason))
         onToast?.(cloudFailText(res.reason))
         return false
       }
+      setCloudStatus(res.status ?? null)
       setCloudCfg((c) => ({ ...c, enabled: v }))
       onToast?.(tr(v ? 'general.cloudSyncEnabled' : 'general.cloudSyncDisabled'))
       return true
@@ -352,16 +354,32 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
     }
   }
 
-  async function handleCloudSyncNow() {
-    if (!window.electronAPI?.cloudSyncNow) return
+  async function transferCloudRecords(action: 'upload' | 'download') {
+    if (cloudBusy || !cloudCfg.enabled || !cloudStatus?.ready) return
     setCloudBusy(true)
+    setCloudErr('')
+    setCloudResult('')
     try {
-      const res = await window.electronAPI.cloudSyncNow()
-      setCloudStatus(res.status)
-      if (!res.ok && res.error) {
-        setCloudErr(res.error)
-        onToast?.(cloudFailText('network'))
+      if (action === 'upload' && !await confirm(tr('general.cloudUploadConfirm'), {
+        danger: true,
+        confirmText: tr('general.cloudUploadOverwrite'),
+      })) return
+
+      const res = action === 'upload'
+        ? await window.electronAPI.uploadCloudRecords()
+        : await window.electronAPI.downloadCloudRecords()
+      if (!res.ok) {
+        setCloudErr(res.missing ? tr('general.cloudBackupMissing')
+          : tr('general.cloudTransferFailed', { error: res.error ?? '' }))
+        return
       }
+      const message = action === 'upload'
+        ? tr('general.cloudUploadDone', { count: res.count })
+        : tr('general.cloudDownloadDone', { count: res.count, duplicates: res.duplicates })
+      setCloudResult(message + (res.skipped ? ' ' + tr('general.cloudDownloadSkipped', { count: res.skipped }) : ''))
+      if (action === 'download' && res.count > 0) await onDataImported()
+    } catch (error) {
+      setCloudErr(tr('general.cloudTransferFailed', { error: error instanceof Error ? error.message : String(error) }))
     } finally {
       setCloudBusy(false)
     }
@@ -401,6 +419,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
 
   const [shortcutRecording, setShortcutRecording] = useState(false)
   const [toggleShortcut, setToggleShortcut] = useState('Alt+Space')
+  const toggleShortcutBeforeRecordRef = useRef(toggleShortcut)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.electronAPI) return
     window.electronAPI.getShortcut().then((sc) => {
@@ -535,6 +554,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
   useEffect(() => {
     if (!shortcutRecording) return
     const prevShortcut = toggleShortcut
+    toggleShortcutBeforeRecordRef.current = prevShortcut
 
     async function onKeyDown(e: KeyboardEvent) {
       if (e.repeat) return
@@ -589,6 +609,14 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
       window.removeEventListener('blur', onBlur)
     }
   }, [shortcutRecording, toggleShortcut])
+
+  useBackHandler(Boolean(recordingAction), () => setRecordingAction(null), BACK_PRIORITY.SHORTCUT_RECORDING)
+  useBackHandler(shortcutRecording, () => {
+    setToggleShortcut(toggleShortcutBeforeRecordRef.current)
+    setShortcutRecording(false)
+  }, BACK_PRIORITY.SHORTCUT_RECORDING)
+  useBackHandler(showAutoCloseHint, () => setShowAutoCloseHint(false), BACK_PRIORITY.POPOVER_MENU)
+  useBackHandler(true, onBack, BACK_PRIORITY.PAGE)
 
   return (
     <div className="h-full flex qp-canvas">
@@ -935,17 +963,18 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                     </div>
 
                     {/* 二维码 */}
-                    {localIp && (ftStatus?.port ?? 0) > 0 && (
+                    {ftStatus?.enabled && ftStatus.ip && !ftStatus.ip.startsWith('127.') && ftStatus.port > 0 && (
                       <div className="flex items-center justify-between gap-4 py-5 px-5 border-b border-zinc-200 dark:border-zinc-800">
                         <div className="flex items-center gap-5 min-w-0">
                           <div className="rounded-lg bg-white p-2 border border-zinc-200 dark:border-zinc-700 flex-shrink-0">
-                            <QRCodeCanvas value={`http://${localIp}:${ftStatus?.port}`} size={90} />
+                            <QRCodeCanvas value={`http://${ftStatus.ip}:${ftStatus.port}`} size={90} />
                           </div>
                           <div className="flex flex-col gap-1 font-mono text-[11px] min-w-0">
                             <span className="text-[13px] font-bold text-zinc-800 dark:text-zinc-200">{tr('ft.scanToSend')}</span>
                             <span className="text-zinc-400 dark:text-zinc-500">STATUS: <span className="text-emerald-600 dark:text-emerald-500 font-bold">ONLINE</span></span>
-                            <span className="text-zinc-400 dark:text-zinc-500 truncate">HOST: <span className="text-zinc-700 dark:text-zinc-300">{localIp}</span></span>
+                            <span className="text-zinc-400 dark:text-zinc-500 truncate">HOST: <span className="text-zinc-700 dark:text-zinc-300">{ftStatus.ip}</span></span>
                             <span className="text-zinc-400 dark:text-zinc-500">PORT: <span className="text-zinc-700 dark:text-zinc-300">{ftStatus?.port}</span></span>
+                            <span className="font-sans text-zinc-600 dark:text-zinc-400">{tr('ft.proxyHint')}</span>
                           </div>
                         </div>
                         <div className="flex-shrink-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white/70 dark:bg-zinc-900/50 px-4 py-3 text-right">
@@ -1284,15 +1313,6 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                           title={tr('general.cloudSyncBase')}
                           className="w-32 h-7 px-2.5 rounded-md text-xs bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 placeholder-zinc-400 dark:placeholder-zinc-600 outline-none focus:border-zinc-400 dark:focus:border-zinc-700 transition-colors font-mono"
                         />
-                        <input
-                          type="number"
-                          min={0}
-                          max={3600}
-                          value={cloudCfg.intervalSecs}
-                          onChange={(e) => setCloudCfg({ ...cloudCfg, intervalSecs: Number(e.target.value) || 0 })}
-                          title={tr('general.cloudSyncInterval')}
-                          className="w-20 h-7 px-2.5 rounded-md text-xs bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 outline-none focus:border-zinc-400 dark:focus:border-zinc-700 transition-colors"
-                        />
                         <button
                           onClick={() => void handleToggleCloudSync(true)}
                           disabled={cloudBusy}
@@ -1300,30 +1320,31 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                         >
                           {tr('general.cloudSyncSave')}
                         </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-2">
                         <button
-                          onClick={handleCloudSyncNow}
-                          disabled={cloudBusy}
-                          className="flex-shrink-0 h-7 px-3 rounded-md bg-zinc-800 dark:bg-zinc-700 hover:bg-zinc-700 dark:hover:bg-zinc-600 disabled:opacity-50 text-xs text-zinc-200 transition-colors font-medium"
+                          type="button"
+                          onClick={() => void transferCloudRecords('upload')}
+                          disabled={cloudBusy || !cloudStatus?.ready}
+                          className="h-8 px-3 rounded-md border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 text-xs font-medium disabled:cursor-not-allowed disabled:text-zinc-600 dark:disabled:text-zinc-400"
                         >
-                          {tr('general.cloudSyncNow')}
+                          {tr('general.cloudUploadRecords')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void transferCloudRecords('download')}
+                          disabled={cloudBusy || !cloudStatus?.ready}
+                          className="h-8 px-3 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium disabled:opacity-50"
+                        >
+                          {tr('general.cloudDownloadRecords')}
                         </button>
                       </div>
-
-                      {cloudErr && (
-                        <span className="block text-[11px] text-red-500 dark:text-red-400">{cloudErr}</span>
-                      )}
-                      {cloudStatus && (
-                        <div className="text-[11px] leading-relaxed">
-                          <span className={cloudStatus.lastError ? 'text-red-500 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-500'}>
-                            {cloudStatus.lastError || tr('general.cloudSyncOn')}
-                          </span>
-                          <span className="block text-zinc-400 dark:text-zinc-500">
-                            {tr('general.cloudSyncLast', { time: cloudStatus.lastSyncAt ? new Date(cloudStatus.lastSyncAt).toLocaleString() : '—' })}
-                          </span>
-                          <span className="block text-zinc-400 dark:text-zinc-500">
-                            {tr('general.cloudSyncStat', { n: cloudStatus.receivedItems, m: cloudStatus.uploadedItems })}
-                          </span>
-                        </div>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400">{tr('general.cloudBackupHint')}</p>
+                      {cloudErr && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{cloudErr}</p>}
+                      {(cloudBusy || cloudResult || cloudStatus?.ready) && (
+                        <p role="status" aria-live="polite" className="text-xs text-zinc-600 dark:text-zinc-300">
+                          {cloudBusy ? tr('general.cloudWorking') : cloudResult || tr('general.cloudSyncOn')}
+                        </p>
                       )}
                     </div>
                   )}

@@ -45,6 +45,11 @@ export function setCurrentWindowAlwaysOnTop(enabled: boolean): Promise<void> {
   return getCurrentWindow().setAlwaysOnTop(enabled);
 }
 
+export function setCurrentWindowImagePreviewActive(active: boolean): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  return window.electronAPI?.floralWindow?.("setImagePreviewActive", active) ?? Promise.resolve();
+}
+
 export function setCurrentWindowSurfaceMode(mode: 'pad' | 'tile', noteId: string): Promise<void> {
   return window.electronAPI!.floralWindow('setSurfaceMode', mode, noteId);
 }

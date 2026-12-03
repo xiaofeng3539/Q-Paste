@@ -16,6 +16,7 @@ import { useDialog } from './components/DialogProvider'
 import { loadShortcuts, saveShortcuts, matchShortcut, ShortcutAction } from './lib/shortcuts'
 import { getQuickPasteIndex, mergeClipboardTexts, toPlainText } from './lib/clipboard-actions'
 import { reconcileActiveFilter } from './lib/sidebar-filters'
+import { BACK_PRIORITY, installQPasteBackListeners, useBackHandler } from './lib/back-navigation'
 
 const isElectron = typeof window !== 'undefined' && !!window.electronAPI
 
@@ -337,40 +338,9 @@ export default function App() {
       timer ??= setTimeout(flush, 16)
     })
 
-    // 云端记录按到达顺序并入列表，保持最新在前。
-    const removeCloudListener = window.electronAPI.onCloudSyncPulled((rows) => {
-      if (!rows.length) return
-      flush()
-      setItems((prev) => {
-        const known = new Set(prev.map((it) => it.id))
-        const incoming = rows
-          .filter((row) => {
-            if (known.has(row.id)) return false
-            known.add(row.id)
-            return true
-          })
-          .map((r) => ({
-            id: r.id,
-            type: r.type as ClipboardItem['type'],
-            content: '',
-            content_loaded: false,
-            preview: r.preview,
-            char_count: r.charCount,
-            storage_size: r.storageSize,
-            created_at: r.createdAt,
-            is_pinned: false,
-            alias: '',
-            tags: [],
-            is_sensitive: false,
-          }))
-        return incoming.length ? [...incoming.reverse(), ...prev] : prev
-      })
-      showToast(tr('toast.cloudSyncPulled', { n: rows.length }))
-    })
     return () => {
       clearTimeout(timer)
       removeClipboardListener()
-      removeCloudListener()
     }
   }, [showToast])
 
@@ -389,6 +359,12 @@ export default function App() {
     setOversizePending(await window.electronAPI.getPendingOversize())
     if (res?.id) setSelectedId(res.id)
   }
+
+  useEffect(() => {
+    installQPasteBackListeners()
+  }, [])
+
+  useBackHandler(Boolean(oversizePending), () => true, BACK_PRIORITY.BLOCKING_OVERLAY)
 
   // 数据库完整性异常提示（启动自愈检查发现时）
   const [dbIssue, setDbIssue] = useState(false)
@@ -420,6 +396,30 @@ export default function App() {
     const cleanup = window.electronAPI.onFtOpenPage(openFileTransfer)
     openFileTransfer()
     return cleanup
+  }, [])
+
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI?.onWindowRepaint) return
+    let raf1 = 0
+    let raf2 = 0
+    const off = window.electronAPI.onWindowRepaint(() => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      raf1 = requestAnimationFrame(() => {
+        const root = document.getElementById('root')
+        if (!root) return
+        root.style.transform = 'translateZ(0)'
+        void root.offsetHeight
+        raf2 = requestAnimationFrame(() => {
+          root.style.transform = ''
+        })
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      off()
+    }
   }, [])
 
   const selectedSummary = useMemo(
@@ -591,6 +591,38 @@ export default function App() {
     setSelectedIds(new Set())
     selectionAnchorRef.current = selectedId
   }, [selectedId])
+
+  useBackHandler(!showSettings, () => {
+    if (selectedIds.size > 0) {
+      clearSelection()
+      return true
+    }
+    if (pendingDeleteId !== null) {
+      setPendingDeleteId(null)
+      return true
+    }
+    if (searchQuery) {
+      setSearchQuery('')
+      return true
+    }
+    if (selectedTag) {
+      setSelectedTag(null)
+      return true
+    }
+    if (selectedSource) {
+      setSelectedSource(null)
+      return true
+    }
+    if (typeFilter !== 'all') {
+      setTypeFilter('all')
+      return true
+    }
+    if (activeTab === 'vault') {
+      setActiveTab('history')
+      return true
+    }
+    return false
+  }, BACK_PRIORITY.VIEW_STATE)
 
   /** 全选当前视图（无关键词/标签/类型过滤时全选全部可见项） */
   const selectAll = useCallback(() => {

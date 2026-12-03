@@ -4,16 +4,19 @@
   "description": "Q-Paste - 跨平台剪贴板管理工具",
   "license": "MIT",
   "main": "dist-electron/main.js",
+  "packageManager": "pnpm@10.34.9",
   "scripts": {
-    "predev": "pnpm run build:floral",
+    "predev": "node node_modules/typescript/bin/tsc --noEmit -p vendor/floral-notepaper/tsconfig.json && node node_modules/vite/bin/vite.js build --config vendor/floral-notepaper/vite.config.ts",
     "dev": "vite",
-    "build:floral": "tsc --noEmit -p vendor/floral-notepaper/tsconfig.json && vite build --config vendor/floral-notepaper/vite.config.ts",
-    "build": "tsc && vite build && tsc --noEmit -p vendor/floral-notepaper/tsconfig.json && vite build --config vendor/floral-notepaper/vite.config.ts && electron-builder",
-    "build:win": "tsc && vite build && tsc --noEmit -p vendor/floral-notepaper/tsconfig.json && vite build --config vendor/floral-notepaper/vite.config.ts && electron-builder --win",
-    "build:win:web": "tsc && vite build && npm run build:floral && electron-builder --win nsis-web --x64 --publish never --config.directories.output=release/web-installer",
-    "verify:win": "npm test && npm --prefix vendor/floral-notepaper test && node --test tests/installer-packaging.test.cjs",
+    "build:floral": "node node_modules/typescript/bin/tsc --noEmit -p vendor/floral-notepaper/tsconfig.json && node node_modules/vite/bin/vite.js build --config vendor/floral-notepaper/vite.config.ts",
+    "build:app": "node scripts/build-app.mjs",
+    "build": "node scripts/build-app.mjs --package",
+    "build:win": "node scripts/build-app.mjs --package --win",
+    "build:win:web": "node scripts/build-app.mjs --package --web",
+    "verify:win": "node node_modules/vitest/vitest.mjs run && node vendor/floral-notepaper/node_modules/vitest/vitest.mjs run --root vendor/floral-notepaper && node scripts/test-runtime.mjs && node --test tests/installer-packaging.test.cjs",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "node node_modules/vitest/vitest.mjs run",
+    "test:runtime": "node scripts/test-runtime.mjs"
   },
   "dependencies": {
     "clsx": "^2.1.1",

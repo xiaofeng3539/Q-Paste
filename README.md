@@ -30,7 +30,7 @@ Q-Paste 静默运行于系统托盘，自动捕获你复制过的文本、链接
 - **保存为文件**：剪贴板文本一键另存为文件
 
 ### 📱 局域网文件传输
-- **扫码即传**：手机首次连接时在电脑上授权。授权后可用原二维码或手机主屏快捷方式直达传输页。支持互传文件、图片、视频与文本消息
+- **扫码即传**：同一 Wi‑Fi 下，手机可用原二维码或主屏快捷方式直达传输页，无需在电脑上授权。支持互传文件、图片、视频与文本消息
 - **聊天式体验**：电脑与手机端均为聊天式界面，像发消息一样传文件
 - **稳定传输**：分块上传 + 断点续传，大文件也可靠
 - **安全省心**：仅局域网内可访问；空闲自动关闭服务，端口、保存路径、接收后自动打开/复制均可配置
@@ -157,27 +157,30 @@ Q-Paste 集成了 [Floral Notepaper](https://github.com/Achilng/floral-notepaper
 ## 💻 本地开发
 
 ```bash
-# 安装依赖
-npm install
+# 安装依赖（唯一包管理器：pnpm，锁文件 pnpm-lock.yaml）
+pnpm install
 
 # 开发模式（热更新 + 自动启动 Electron）
-npm run dev
+pnpm dev
 
 # 类型检查
-npx tsc --noEmit
+pnpm exec tsc --noEmit
 
 # 构建（当前平台）
-npm run build
+pnpm build
 
 # 构建 Windows 安装包
-npm run build:win
+pnpm build:win
 
 # 检查 Windows 安装包、桌面与花笺测试
-npm run verify:win
+pnpm verify:win
 
 # 发布 GitHub Release（需配置 GH_TOKEN）
-npx electron-builder --publish always
+pnpm exec electron-builder --publish always
 ```
+
+> 仓库只保留 `pnpm-lock.yaml`，请勿再生成 `package-lock.json`。
+> `pnpm build` / `pnpm build:win` 会先清空 `dist` 与 `dist-electron`，再依次构建主渲染层、花笺页面，最后打包，顺序不可颠倒。
 
 构建产物输出到 `release/` 目录。
 

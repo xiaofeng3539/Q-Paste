@@ -18,7 +18,7 @@ if (!process.versions.electron) {
     console.log(`History UI evidence: ${output}`)
   })
 } else {
-  const { app, BrowserWindow, dialog } = require('electron')
+  const { app, BrowserWindow } = require('electron')
   const workspace = path.resolve(__dirname, '..')
   const root = process.env.QPASTE_SMOKE_APP_ROOT || workspace
   const output = process.env.QPASTE_HISTORY_OUTPUT
@@ -27,15 +27,6 @@ if (!process.versions.electron) {
   const getPath = app.getPath.bind(app)
   app.getPath = (key) => key === 'documents' ? output : getPath(key)
   app.setLoginItemSettings = () => {}
-  const showMessageBox = dialog.showMessageBox.bind(dialog)
-  let approvals = 0
-  dialog.showMessageBox = async (...args) => {
-    if (args.at(-1)?.message === '允许这台设备连接 Q-Paste？') {
-      approvals++
-      return { response: 0, checkboxChecked: false }
-    }
-    return showMessageBox(...args)
-  }
   const Module = require('node:module'), load = Module._load
   Module._load = function (id) {
     const result = load.apply(this, arguments)
@@ -91,11 +82,8 @@ if (!process.versions.electron) {
       const phone = (code) => evaluate(mobile, code)
       await mobile.loadURL(`http://${lan.ip}:${lan.port}/`)
       mobile.showInactive()
-      assert.equal((await fetch(`http://${lan.ip}:${lan.port}/poll`)).status, 401)
-      await until(() => phone(`Boolean(document.querySelector('#trust-device'))`))
-      await phone(`document.querySelector('#trust-device').click()`)
+      assert.equal((await fetch(`http://${lan.ip}:${lan.port}/poll`)).status, 200)
       await until(() => phone(`typeof socket !== 'undefined' && socket.readyState === 1`))
-      assert.equal(approvals, 1)
       await pc(`window.electronAPI.ftSendChatText('手机待清除消息')`)
       await until(() => phone(`chatBox.textContent.includes('手机待清除消息')`))
       assert.ok(await pc(`(await window.electronAPI.ftGetChatHistory()).at(-1).id`) > oldId)
@@ -120,7 +108,7 @@ if (!process.versions.electron) {
       assert.ok(await phone(`chatBox.textContent.includes('清空后继续通信')`))
 
       const transferUrl = `http://${lan.ip}:${lan.port}/`
-      const transferVisible = async () => main.isVisible() && main.isFocused()
+      const transferVisible = async () => main.isVisible() && !main.isMinimized()
         && await pc(`Boolean(document.querySelector('[data-testid="ft-message-list"]'))`)
       const transferAtBottom = () => pc(`(() => {
         const panel = document.querySelector('[data-testid="ft-message-list"]')?.parentElement.closest('.overflow-y-auto');
@@ -132,7 +120,6 @@ if (!process.versions.electron) {
       mobile.show()
       await mobile.loadURL(transferUrl)
       await until(transferVisible)
-      assert.equal(approvals, 1, '已信任的手机应直接打开传输页')
       assert.ok(await transferAtBottom(), '手机唤起应滚到桌面传输页底部')
       assert.equal(await pc(`document.body.textContent.includes('手机桌面快捷方式')`), false)
 
@@ -151,20 +138,157 @@ if (!process.versions.electron) {
       await mobile.loadURL('about:blank')
       mobile.focus()
       assert.equal(main.isFocused(), false)
-      const [credential] = await mobile.webContents.session.cookies.get({ url: transferUrl, name: 'qpaste_lan_device' })
       const wakeResponse = await fetch(new URL('/api/open-desktop', transferUrl), {
-        method: 'POST', headers: { Origin: new URL(transferUrl).origin, Cookie: `${credential.name}=${credential.value}` },
+        method: 'POST', headers: { Origin: new URL(transferUrl).origin },
       })
       assert.equal(wakeResponse.status, 204)
       await until(transferVisible)
+
+      if (process.platform === 'win32') {
+        const user32 = require('koffi').load('user32.dll')
+        const GetWindow = user32.func('uintptr_t __stdcall GetWindow(uintptr_t hwnd, uint32_t command)')
+        const handle = window => {
+          const nativeHandle = window.getNativeWindowHandle()
+          return nativeHandle.length === 8 ? nativeHandle.readBigUInt64LE() : BigInt(nativeHandle.readUInt32LE())
+        }
+        const isAbove = (window, other) => {
+          // GW_HWNDPREV walks toward the top of the actual Windows Z order.
+          for (let hwnd = BigInt(GetWindow(handle(other), 3)); hwnd; hwnd = BigInt(GetWindow(hwnd, 3))) {
+            if (hwnd === handle(window)) return true
+          }
+          return false
+        }
+        const wake = async () => {
+          const response = await fetch(new URL('/api/open-desktop', transferUrl), {
+            method: 'POST', headers: { Origin: new URL(transferUrl).origin },
+          })
+          assert.equal(response.status, 204)
+        }
+        const { focus, show } = main
+        main.focus = () => {}
+        main.show = () => main.showInactive()
+        try {
+          mobile.focus()
+          await until(() => mobile.isFocused() && !main.isFocused())
+          await wake()
+          assert.equal(main.isAlwaysOnTop(), true, 'Focus denial must still bring the transfer window above other apps')
+          await sleep(2800)
+          assert.ok(main.isAlwaysOnTop() && isAbove(main, mobile), 'Transfer window must stay visible if Windows does not grant focus')
+
+          mobile.setAlwaysOnTop(true, 'screen-saver')
+          await until(() => isAbove(mobile, main))
+          await wake()
+          assert.ok(isAbove(main, mobile), 'Another shortcut tap must raise the window above an existing topmost window')
+          main.minimize()
+          await until(() => main.isMinimized() && !main.isAlwaysOnTop())
+        } finally {
+          Object.assign(main, { focus, show })
+          mobile.setAlwaysOnTop(false)
+        }
+        await wake()
+        await until(transferVisible)
+        assert.equal(main.isAlwaysOnTop(), true, 'Restoring from minimized must also enable topmost')
+        main.focus()
+        await until(() => main.isFocused())
+        mobile.focus()
+        await until(() => !main.isFocused() && main.isAlwaysOnTop())
+        main.hide()
+        await until(() => !main.isVisible() && !main.isAlwaysOnTop())
+        await wake()
+        await until(transferVisible)
+        const snap = await main.webContents.capturePage()
+        const bmp = snap.toBitmap()
+        let nonBlank = 0
+        for (let i = 0; i < bmp.length; i += 16) {
+          if (bmp[i] !== 250 || bmp[i + 1] !== 250 || bmp[i + 2] !== 250) nonBlank++
+        }
+        assert.ok(nonBlank > 100, 'LAN auto-popup must render content instead of blank #fafafa surface')
+      }
+
+      // 回归场景 1：已打开过旧局域网标签页（未刷新、未经过 /shortcut/），切回前台触发 visibilitychange 唤起隐藏中的电脑端
+      await mobile.loadURL(transferUrl)
+      await until(transferVisible)
+      // 手机刚打开传输页时会把设置菜单强制切到“局域网文件传输”，
+      // 等这次请求落地再点“通用”，否则菜单会被异步效果切回去。
+      await sleep(900)
+      await pc(`[...document.querySelectorAll('button')].find(el => el.textContent.trim() === '通用').click()`)
+      await until(() => pc(`!document.querySelector('[data-testid="ft-message-list"]')`), 'general settings instead of transfer list')
+      mobile.hide()
+      await until(() => phone(`document.visibilityState === 'hidden'`))
+      main.hide()
+      await until(() => !main.isVisible() && !main.isAlwaysOnTop())
+      mobile.show()
+      await until(transferVisible)
+      await until(transferAtBottom)
+      assert.equal(main.isAlwaysOnTop(), true, 'Resuming existing LAN browser tab must wake and pin desktop window')
+      const resumeSnap = await main.webContents.capturePage()
+      const resumeBmp = resumeSnap.toBitmap()
+      let resumeNonBlank = 0
+      for (let i = 0; i < resumeBmp.length; i += 16) {
+        if (resumeBmp[i] !== 250 || resumeBmp[i + 1] !== 250 || resumeBmp[i + 2] !== 250) resumeNonBlank++
+      }
+      assert.ok(resumeNonBlank > 100, 'Resuming existing LAN tab must not render blank #fafafa surface')
+      if (process.platform === 'win32') {
+        await sleep(150)
+        const koffi = require('koffi')
+        const user32 = koffi.load('user32.dll')
+        const gdi32 = koffi.load('gdi32.dll')
+        const GetWindowRect = user32.func('int __stdcall GetWindowRect(uintptr_t hwnd, _Out_ int32_t* lpRect)')
+        const GetDC = user32.func('uintptr_t __stdcall GetDC(uintptr_t hwnd)')
+        const ReleaseDC = user32.func('int __stdcall ReleaseDC(uintptr_t hwnd, uintptr_t hdc)')
+        const PrintWindow = user32.func('int __stdcall PrintWindow(uintptr_t hwnd, uintptr_t hdc, uint32_t flags)')
+        const CreateCompatibleDC = gdi32.func('uintptr_t __stdcall CreateCompatibleDC(uintptr_t hdc)')
+        const CreateCompatibleBitmap = gdi32.func('uintptr_t __stdcall CreateCompatibleBitmap(uintptr_t hdc, int w, int h)')
+        const SelectObject = gdi32.func('uintptr_t __stdcall SelectObject(uintptr_t hdc, uintptr_t obj)')
+        const GetPixel = gdi32.func('uint32_t __stdcall GetPixel(uintptr_t hdc, int x, int y)')
+        const DeleteObject = gdi32.func('int __stdcall DeleteObject(uintptr_t obj)')
+        const DeleteDC = gdi32.func('int __stdcall DeleteDC(uintptr_t hdc)')
+        const nativeHandle = main.getNativeWindowHandle()
+        const hwnd = nativeHandle.length === 8 ? nativeHandle.readBigUInt64LE() : BigInt(nativeHandle.readInt32LE())
+        const rect = new Int32Array(4)
+        assert.ok(GetWindowRect(hwnd, rect))
+        const pwW = Math.max(1, rect[2] - rect[0])
+        const pwH = Math.max(1, rect[3] - rect[1])
+        const screenDc = GetDC(0)
+        const memDc = CreateCompatibleDC(screenDc)
+        const hbm = CreateCompatibleBitmap(screenDc, pwW, pwH)
+        const old = SelectObject(memDc, hbm)
+        try {
+          assert.ok(PrintWindow(hwnd, memDc, 2), 'Win32 PrintWindow(PW_RENDERFULLCONTENT) must succeed')
+          let pwNonBlank = 0
+          for (let y = 60; y < pwH - 60; y += 60) {
+            for (let x = 60; x < pwW - 60; x += 60) {
+              const bgr = GetPixel(memDc, x, y)
+              if (bgr !== 0x00fafafa) pwNonBlank++
+            }
+          }
+          assert.ok(pwNonBlank > 10, 'Native Win32 DWM surface must contain non-#FAFAFA rendered UI pixels')
+        } finally {
+          SelectObject(memDc, old)
+          DeleteObject(hbm)
+          DeleteDC(memDc)
+          ReleaseDC(0, screenDc)
+        }
+      }
+
+      // 回归场景 2：旧标签页从 bfcache 恢复触发 pageshow(persisted=true) 时，唤醒隐藏中的电脑端
+      main.hide()
+      await until(() => !main.isVisible() && !main.isAlwaysOnTop())
+      await phone(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`)
+      await until(transferVisible)
+      assert.equal(main.isAlwaysOnTop(), true, 'bfcache pageshow resume must wake and pin desktop window')
 
       // The switch replaces the renderer that initiated it. Wait for the new page instead of its IPC reply.
       void pc(`window.electronAPI.switchAppMode('floral')`).catch(() => {})
       await until(() => main.webContents.getURL().includes('/dist/floral/index.html') && !main.webContents.isLoading())
       main.hide()
+      await until(() => !main.isVisible())
       mobile.show()
+      const wakeFromFloralStart = Date.now()
       await mobile.loadURL(`${transferUrl}shortcut/${'a'.repeat(32)}`)
       await until(transferVisible)
+      const wakeFromFloralMs = Date.now() - wakeFromFloralStart
+      assert.ok(wakeFromFloralMs < 2500, `Waking from hidden floral mode took ${wakeFromFloralMs}ms (expected < 2500ms without did-stop-loading stall)`)
       await until(transferAtBottom)
       assert.equal(mobile.webContents.getURL(), transferUrl)
 

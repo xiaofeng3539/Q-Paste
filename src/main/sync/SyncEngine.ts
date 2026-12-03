@@ -91,12 +91,12 @@ export class SyncEngine {
    * 初始化与鉴权配置：加载本地游标并确保远端目录就绪。
    * enabled=false 时仅记录配置，不发起任何网络请求。
    */
-  init(config: SyncConfig, statePath: string): Promise<void> {
+  init(config: SyncConfig, statePath: string, backupOnly = false): Promise<void> {
     this.stopAutoSync()
-    return this.enqueue(() => this.configure(config, statePath))
+    return this.enqueue(() => this.configure(config, statePath, backupOnly))
   }
 
-  private async configure(config: SyncConfig, statePath: string): Promise<void> {
+  private async configure(config: SyncConfig, statePath: string, backupOnly: boolean): Promise<void> {
     const cfg: SyncConfig = {
       ...config,
       webdavUrl: config.webdavUrl.trim().replace(/\/+$/, ''),
@@ -117,6 +117,14 @@ export class SyncEngine {
     }
     if (!cfg.deviceId) throw new SyncError('deviceId 不能为空')
 
+    this.knownDirs.clear()
+    if (backupOnly) {
+      await this.ensureDir(this.rp('backup'))
+      this.ready = true
+      this.status = { ...this.status, ready: true, lastError: null }
+      return
+    }
+
     const remoteKey = computeContentHash(JSON.stringify([cfg.webdavUrl, cfg.basePath, cfg.username, cfg.deviceId]))
     const previousKey = this.state.remoteKey
     const saved = await readFile(statePath, 'utf8')
@@ -127,7 +135,6 @@ export class SyncEngine {
     if ((previousKey || saved?.remoteKey) && (previousKey || saved?.remoteKey) !== remoteKey) {
       this.status = { ...this.status, lastSyncAt: null }
     }
-    this.knownDirs.clear()
     await this.ensureRemoteDirs()
     // 已发布的批次可能在保存本地序号前中断。重启后从远端恢复序号，避免覆盖批次。
     this.publishedSeq = this.state.localSeq
@@ -253,6 +260,16 @@ export class SyncEngine {
     return this.enqueue(async () => {
       if (!this.ready || !this.cfg) throw new SyncError('云同步未启用')
       await this.uploadAtomic(this.rp(relative), data)
+    })
+  }
+
+  downloadFile(relative: string): Promise<string | null> {
+    return this.enqueue(async () => {
+      if (!this.ready) throw new SyncError('云同步未启用')
+      const response = await this.davRequest('GET', this.rp(relative))
+      if (response.status === 404) return null
+      if (!response.ok) throw new SyncError('下载失败（HTTP ' + response.status + '）')
+      return response.text
     })
   }
 

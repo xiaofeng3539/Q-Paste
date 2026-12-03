@@ -1,14 +1,4 @@
-import type { CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from './main/sync/types'
-
-export interface CloudSyncPulledItem {
-  id: number
-  type: string
-  content: string
-  preview: string
-  charCount: number
-  storageSize: number
-  createdAt: string
-}
+import type { CloudBackupResult, CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from './main/sync/types'
 
 /* ── 局域网文件传输（移植自 Tiez） ── */
 
@@ -136,8 +126,8 @@ export interface ElectronAPI {
   getCloudSyncConfig: () => Promise<CloudSyncConfig>
   getCloudSyncStatus: () => Promise<CloudSyncStatus>
   toggleWebDav: (config: Partial<CloudSyncConfig>, state: boolean) => Promise<WebDavToggleResult>
-  cloudSyncNow: () => Promise<{ ok: boolean; error?: string; status: CloudSyncStatus }>
-  onCloudSyncPulled: (callback: (items: CloudSyncPulledItem[]) => void) => () => void
+  uploadCloudRecords: () => Promise<CloudBackupResult>
+  downloadCloudRecords: () => Promise<CloudBackupResult>
   getWindowMaximized: () => Promise<boolean>
   showWindowSystemMenu: () => Promise<boolean>
   getAppIcon: () => Promise<string>
@@ -149,6 +139,8 @@ export interface ElectronAPI {
   onDbIntegrityIssue: (callback: () => void) => () => void
   openLogsDir: () => Promise<boolean>
   onWindowMaximizeChanged: (callback: (maximized: boolean) => void) => () => void
+  onWindowRepaint?: (callback: () => void) => () => void
+  onNavigateBack?: (callback: () => void) => () => void
   ftToggle: (enabled: boolean, port?: number) => Promise<{ success: boolean; port: number; error?: string }>
   ftStatus: () => Promise<FtStatus>
   ftGetSettings: () => Promise<FtSettings>

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils, webFrame } from 'electron'
-import type { CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
+import type { CloudBackupResult, CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
 
 // 隐藏一段时间后释放 Blink 图片/资源缓存；不触发 GC，也不改变窗口状态。
 window.addEventListener('DOMContentLoaded', () => {
@@ -39,16 +39,6 @@ export interface FtSettings {
   autoClose: boolean
   autoCopy: boolean
   bindIp: string
-}
-
-export interface CloudSyncPulledItem {
-  id: number
-  type: string
-  content: string
-  preview: string
-  charCount: number
-  storageSize: number
-  createdAt: string
 }
 
 contextBridge.exposeInMainWorld('electronAPI', {
@@ -169,6 +159,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('window:maximize-changed', handler)
     return () => ipcRenderer.removeListener('window:maximize-changed', handler)
   },
+  onWindowRepaint: (callback: () => void) => {
+    const handler = () => callback()
+    ipcRenderer.on('window:repaint', handler)
+    return () => ipcRenderer.removeListener('window:repaint', handler)
+  },
+  onNavigateBack: (callback: () => void) => {
+    const handler = () => callback()
+    ipcRenderer.on('app:navigate-back', handler)
+    return () => ipcRenderer.removeListener('app:navigate-back', handler)
+  },
   closeWindow: () => ipcRenderer.invoke('window:close'),
 
   // Auto-start
@@ -213,13 +213,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('cloud-sync:get-status') as Promise<CloudSyncStatus>,
   toggleWebDav: (config: Partial<CloudSyncConfig>, state: boolean) =>
     ipcRenderer.invoke('webdav:toggle', config, state) as Promise<WebDavToggleResult>,
-  cloudSyncNow: () =>
-    ipcRenderer.invoke('cloud-sync:sync-now') as Promise<{ ok: boolean; error?: string; status: CloudSyncStatus }>,
-  onCloudSyncPulled: (callback: (items: CloudSyncPulledItem[]) => void) => {
-    const handler = (_event: any, items: CloudSyncPulledItem[]) => callback(items)
-    ipcRenderer.on('cloud-sync:pulled', handler)
-    return () => ipcRenderer.removeListener('cloud-sync:pulled', handler)
-  },
+  uploadCloudRecords: () => ipcRenderer.invoke('cloud-sync:upload-records') as Promise<CloudBackupResult>,
+  downloadCloudRecords: () => ipcRenderer.invoke('cloud-sync:download-records') as Promise<CloudBackupResult>,
 
   // LAN file transfer (phone ↔ PC, ported from Tiez)
   ftToggle: (enabled: boolean, port?: number) =>

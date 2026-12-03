@@ -51,6 +51,10 @@ if (!process.versions.electron) {
       const verifyTitleBar = async (mode, buttonTitle) => {
         const hitTest = (point) => Number(send(handle, 0x84, 0, hitParameters(point)))
         await until(() => hitTest({x: 290, y: 18}) === 2)
+        // 页面加载完成不等于 React 已挂载模式切换按钮，先等元素出现再取坐标
+        await until(() => win.webContents.executeJavaScript(
+          `Boolean(document.querySelector('button[title=' + JSON.stringify(${JSON.stringify(buttonTitle)}) + ']'))`
+        ).catch(() => false))
         const button = await win.webContents.executeJavaScript(`(() => {
           const rect = document.querySelector('button[title=' + JSON.stringify(${JSON.stringify(buttonTitle)}) + ']').getBoundingClientRect()
           return {x:Math.round(rect.x+rect.width/2),y:Math.round(rect.y+rect.height/2)}

@@ -17,6 +17,15 @@ function createServer() {
 }
 
 describe('文件传输服务启动', () => {
+  it('手动绑定后展示实际绑定的地址，即使此前设置过另一个展示地址', async () => {
+    const transfer = createServer()
+    transfer.setDisplayIp('192.168.1.10')
+    ;(transfer as any).bindListener = async () => ({ server: { on: vi.fn(), close: vi.fn() }, port: 18888 })
+    try {
+      await transfer.start(18888, false, { host: '192.168.1.20' })
+      expect(transfer.status.ip).toBe('192.168.1.20')
+    } finally { transfer.stop() }
+  })
   it('并发启动只绑定一次端口', async () => {
     const transfer = createServer()
     let resolveBind!: () => void

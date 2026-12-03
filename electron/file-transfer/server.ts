@@ -166,11 +166,11 @@ async function readAvailableIps(): Promise<string[]> {
   const candidates: Array<{ name: string; ip: string }> = []
   for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
     const nameLower = name.toLowerCase()
-    if (virtualHints.some((h) => nameLower.includes(h))) continue
+    if (virtualHints.some((h) => nameLower.includes(h)) || /\b(?:tun\d*|tap\d*|wintun|wireguard|vpn)\b/.test(nameLower)) continue
     for (const addr of addrs ?? []) {
       if (addr.internal || addr.family !== 'IPv4') continue
       if (connectedIps && !connectedIps.has(addr.address)) continue
-      if (addr.address.startsWith('192.168.') || addr.address.startsWith('10.') || addr.address.startsWith('172.')) {
+      if (/^(?:192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(addr.address)) {
         candidates.push({ name: nameLower, ip: addr.address })
       }
     }
@@ -326,11 +326,13 @@ export class FileTransferServer {
   }
 
   private async startListening(preferredPort: number, autoClose: boolean, opts: { pin?: string; host?: string } | undefined, generation: number): Promise<number> {
-    const detectedIp = !this.displayIp || this.displayIp === '0.0.0.0' ? (await getAvailableIps())[0] : undefined
+    const bindHost = opts?.host?.trim() || '0.0.0.0'
+    const detectedIp = bindHost === '0.0.0.0' && (!this.displayIp || this.displayIp === '0.0.0.0')
+      ? (await getAvailableIps())[0] : undefined
     if (generation !== this.startGeneration) throw new Error('文件传输服务启动已取消')
     // 配对码功能已移除：opts.pin 保留骨架，固定置空（恢复：此处读取 opts.pin 并放开 checkPin）
     this.pin = ''
-    this.bindHost = opts?.host?.trim() || '0.0.0.0'
+    this.bindHost = bindHost
     const { server, port } = await this.bindListener(preferredPort)
     if (generation !== this.startGeneration) {
       server.close()
@@ -342,7 +344,9 @@ export class FileTransferServer {
     this.autoClose = autoClose
     this.touch()
     // 等价 Tiez get_local_ip_addr：启动即探测展示用 IP
-    if (!this.displayIp || this.displayIp === '0.0.0.0') {
+    if (bindHost !== '0.0.0.0') {
+      this.displayIp = bindHost
+    } else if (!this.displayIp || this.displayIp === '0.0.0.0') {
       this.displayIp = detectedIp ?? '127.0.0.1'
     }
     server.on('request', (req, res) => this.handleRequest(req, res))

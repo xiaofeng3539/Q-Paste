@@ -1,6 +1,7 @@
 import { ReactNode, useEffect } from 'react'
 import { X } from 'lucide-react'
 import { cn } from '../lib/utils'
+import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 
 interface ModalProps {
   open: boolean
@@ -27,6 +28,8 @@ export default function Modal({
   dismissable = true,
   width = 'max-w-sm',
 }: ModalProps) {
+  useBackHandler(open, onClose, BACK_PRIORITY.MODAL)
+
   // Esc 关闭
   useEffect(() => {
     if (!open) return

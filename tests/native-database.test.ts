@@ -59,6 +59,12 @@ describe('原生 SQLite 历史库', () => {
       const cloud = runDatabaseTask(task) as { payload: string; hash: string }
       expect(JSON.parse(cloud.payload).items).toHaveLength(2)
       expect(runDatabaseTask({ ...task, previousHash: cloud.hash })).toEqual({ hash: cloud.hash, payload: null })
+      const downloaded = JSON.parse(cloud.payload)
+      downloaded.items.push({ ...downloaded.items[0], content: '仅云端拥有', alias: '' })
+      const downloadTask = { kind: 'import-json' as const, layout, payload: JSON.stringify(downloaded) }
+      expect(runDatabaseTask(downloadTask)).toEqual({ count: 1, duplicates: 2, skipped: 0 })
+      expect(runDatabaseTask(downloadTask)).toEqual({ count: 0, duplicates: 3, skipped: 0 })
+      expect(db.exec("SELECT count(*) FROM items WHERE content = 'private'")[0].values).toEqual([[1]])
       db.run('DELETE FROM items')
       const importTask = { kind: 'import-json' as const, layout, file: target }
       expect(runDatabaseTask(importTask)).toEqual({ count: 3, duplicates: 0, skipped: 0 })

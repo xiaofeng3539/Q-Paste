@@ -115,6 +115,11 @@ import {
   TILE_WINDOW_UNPINNED_EVENT,
   syncPinnedTileIds,
 } from "../features/windows/tileWindowEvents";
+import {
+  FLORAL_BACK_PRIORITY,
+  installFloralBackListeners,
+  useFloralBackHandler,
+} from "../features/navigation/backNavigation";
 
 type SaveState = "idle" | "dirty" | "saving" | "saved" | "error";
 type SidePanelMode = "about" | "settings";
@@ -1186,6 +1191,7 @@ export function MainWindow({
     }
 
     function handleDocumentMouseDown(event: globalThis.MouseEvent) {
+      if (event.button === 3 || event.button === 4) return;
       const target = event.target;
       if (target instanceof Node && noteMenuRef.current?.contains(target)) return;
       const clickedNoteItem =
@@ -1608,6 +1614,69 @@ export function MainWindow({
   const handleCloseAbout = useCallback(() => {
     setAboutOpen(false);
   }, []);
+
+  useEffect(() => {
+    installFloralBackListeners();
+  }, []);
+
+  useFloralBackHandler(deleteConfirm, () => {
+    setDeleteConfirm(false);
+    setDeleteExiting(false);
+    setDeleteTargetNoteIds([]);
+  }, FLORAL_BACK_PRIORITY.DELETE_MODAL);
+
+  useFloralBackHandler(Boolean(noteMenu) && !noteMenuClosing, () => {
+    if (noteMenuMode === "move") {
+      setNoteMenuMode("main");
+      return true;
+    }
+    setNoteMenuClosing(true);
+    return true;
+  }, FLORAL_BACK_PRIORITY.CONTEXT_MENU);
+
+  useFloralBackHandler(Boolean(categoryMenu) && !categoryMenuClosing, () => {
+    if (categoryMenuConfirmDelete) {
+      switchCategoryMenuPanel(false);
+      return true;
+    }
+    setCategoryMenuClosing(true);
+    return true;
+  }, FLORAL_BACK_PRIORITY.CONTEXT_MENU);
+
+  useFloralBackHandler(settingsOpen || aboutOpen, () => {
+    if (settingsOpen) {
+      handleCloseSettings();
+      return true;
+    }
+    if (aboutOpen) {
+      handleCloseAbout();
+      return true;
+    }
+    return false;
+  }, FLORAL_BACK_PRIORITY.SIDE_PANEL);
+
+  useFloralBackHandler(showCategoryInput || renamingCategory !== null, () => {
+    if (showCategoryInput) {
+      setShowCategoryInput(false);
+      setCategoryInputValue("");
+      return true;
+    }
+    if (renamingCategory !== null) {
+      setRenamingCategory(null);
+      setRenameCategoryValue("");
+      return true;
+    }
+    return false;
+  }, FLORAL_BACK_PRIORITY.INLINE_EDIT);
+
+  useFloralBackHandler(multiSelectedNoteIds.size > 0, () => {
+    setMultiSelectedNoteIds(new Set());
+    selectionAnchorRef.current = null;
+  }, FLORAL_BACK_PRIORITY.SELECTION);
+
+  useFloralBackHandler(searchQuery.trim().length > 0, () => {
+    setSearchQuery("");
+  }, FLORAL_BACK_PRIORITY.SEARCH);
 
   const handleImportNote = async () => {
     try {
