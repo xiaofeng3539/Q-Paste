@@ -820,9 +820,11 @@ export default function App() {
   )
 
   const handleUpdate = useCallback(
-    async (id: number, content: string) => {
-      const preview = content.length > 100 ? content.slice(0, 100) + '...' : content
-      const charCount = content.length
+    async (id: number, content: string, options?: { richText?: boolean }) => {
+      // 富文本按纯文本算摘要与字数（与剪贴板捕获时的语义一致），避免列表里出现 HTML 标签
+      const plain = options?.richText ? toPlainText('html', content) : content
+      const preview = plain.length > 100 ? plain.slice(0, 100) + '...' : plain
+      const charCount = plain.length
       const storageSize = new TextEncoder().encode(content).length
       try {
         if (isElectron) {
@@ -832,11 +834,11 @@ export default function App() {
         showToast(tr('toast.error', { error: err?.message ?? String(err) }))
         return
       }
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === id ? { ...it, content: isElectron ? '' : content, content_loaded: !isElectron, preview, char_count: charCount, storage_size: storageSize } : it
-        )
-      )
+      const updateSummary = (it: ClipboardItem) => it.id === id
+        ? { ...it, content: isElectron ? '' : content, content_loaded: !isElectron, preview, char_count: charCount, storage_size: storageSize }
+        : it
+      setItems((prev) => prev.map(updateSummary))
+      setSearchResults((prev) => prev?.map(updateSummary) ?? null)
       showToast(tr('toast.updated'))
     },
     []

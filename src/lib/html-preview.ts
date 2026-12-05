@@ -1,7 +1,7 @@
 import type { ClipboardItem } from '../types'
 
 const CONTEXT_MENU_SCRIPT =
-  '<script nonce="qpaste-context">document.addEventListener("contextmenu",function(e){e.preventDefault();parent.postMessage({type:"qpaste-html-context-menu",x:e.clientX,y:e.clientY,selection:getSelection()?.toString()||""},"*")})</script>'
+  '<script nonce="qpaste-context">document.addEventListener("contextmenu",function(e){e.preventDefault();parent.postMessage({type:"qpaste-html-context-menu",x:e.clientX,y:e.clientY,selection:getSelection()?.toString()||""},"*")});document.addEventListener("dblclick",function(e){e.preventDefault();parent.postMessage({type:"qpaste-html-enter-edit"},"*")})</script>'
 
 function escapeHtml(text: string): string {
   return text
@@ -10,6 +10,10 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
+}
+
+export function htmlFromPlainText(text: string): string {
+  return '<div style="white-space:pre-wrap">' + escapeHtml(text).replace(/\n/g, '<br>') + '</div>'
 }
 
 /**

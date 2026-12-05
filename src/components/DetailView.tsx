@@ -12,7 +12,8 @@ import JsonTreeView from './JsonTreeView'
 import { inspectClipboardText } from '../lib/smart-inspect'
 import { canSaveOcrResult, createOcrWorkerSession, cropImageForOcr, invalidateOcrTask, isValidOcrRegion, normalizeOcrText, ocrActionErrorMessage, ocrErrorMessage, openOcrSelection, shouldApplyOcrResult, type OcrRegion } from '../lib/ocr'
 import { appendRichTextPasteValue, appendTextContextPasteValue, getTextContextCopyValue, insertTextAtSelection, supportsTextContextMenu } from '../lib/text-context-menu'
-import { buildHtmlPreviewDoc, getHtmlPreviewFrameKey, isHtmlPreviewReady } from '../lib/html-preview'
+import { buildHtmlPreviewDoc, extractHtmlPreviewBody, getHtmlPreviewFrameKey, htmlFromPlainText, isHtmlPreviewReady } from '../lib/html-preview'
+import { toPlainText } from '../lib/clipboard-actions'
 import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
 
 interface DetailViewProps {
@@ -24,7 +25,7 @@ interface DetailViewProps {
   onUpdateOcrText?: (id: number, ocrText: string) => Promise<void>
   onFilterBySource?: (source: string) => void
   onDelete: (id: number) => void
-  onUpdate: (id: number, content: string) => void
+  onUpdate: (id: number, content: string, options?: { richText?: boolean }) => void
   onTogglePin: (id: number) => void
   onUpdateAlias: (id: number, alias: string) => void
   onUpdateTags: (id: number, tags: string[]) => void
@@ -98,6 +99,7 @@ export default function DetailView({
   const [isEditing, setIsEditing] = useState(false)
   const [editContent, setEditContent] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const htmlEditOriginal = useRef('')
   const htmlPreviewRef = useRef<HTMLIFrameElement>(null)
   const [textContextMenu, setTextContextMenu] = useState<{ x: number; y: number; selection: string; editing: boolean; selectionStart: number; selectionEnd: number } | null>(null)
 
@@ -215,10 +217,32 @@ export default function DetailView({
     return () => document.removeEventListener('click', close)
   }, [textContextMenu])
 
+  const enterEditMode = useCallback(async () => {
+    if (!item || item.type === 'image' || item.type === 'files') return
+    if (item.type === 'html' && item.is_sensitive && !showSensitive) return
+    try {
+      const content = isElectron ? await readHistoryContent(item, window.electronAPI.getItemContent) : item.content
+      if (currentItemIdRef.current !== item.id) return
+      if (item.type === 'html') {
+        htmlEditOriginal.current = toPlainText('html', extractHtmlPreviewBody(content))
+        setEditContent(htmlEditOriginal.current)
+      } else {
+        setEditContent(content)
+      }
+      setIsEditing(true)
+    } catch { onToast?.('读取正文失败，请重试') }
+  }, [item, onToast, showSensitive])
+
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== htmlPreviewRef.current?.contentWindow || event.data?.type !== 'qpaste-html-context-menu') return
-      const rect = htmlPreviewRef.current.getBoundingClientRect()
+      const frame = htmlPreviewRef.current
+      if (!frame || event.source !== frame.contentWindow) return
+      if (event.data?.type === 'qpaste-html-enter-edit') {
+        void enterEditMode()
+        return
+      }
+      if (event.data?.type !== 'qpaste-html-context-menu') return
+      const rect = frame.getBoundingClientRect()
       setTextContextMenu({
         x: rect.left + event.data.x,
         y: rect.top + event.data.y,
@@ -230,7 +254,7 @@ export default function DetailView({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [])
+  }, [enterEditMode])
 
   // Auto-focus alias input
   useEffect(() => {
@@ -247,20 +271,14 @@ export default function DetailView({
     }
   }, [showTagInput])
 
-  async function enterEditMode() {
-    if (!item || item.type === 'image' || item.type === 'html' || item.type === 'files') return
-    try {
-      const content = isElectron ? await readHistoryContent(item, window.electronAPI.getItemContent) : item.content
-      if (currentItemIdRef.current !== item.id) return
-      setEditContent(content)
-      setIsEditing(true)
-    } catch { onToast?.('读取正文失败，请重试') }
-  }
-
   function saveEdit() {
     if (!item) return
     const trimmed = editContent.trim()
-    if (trimmed && trimmed !== item.content) {
+    if (item.type === 'html') {
+      if (trimmed && trimmed !== htmlEditOriginal.current.trim()) {
+        onUpdate(item.id, htmlFromPlainText(trimmed), { richText: true })
+      }
+    } else if (trimmed && trimmed !== item.content) {
       onUpdate(item.id, trimmed)
     }
     setIsEditing(false)
@@ -298,13 +316,13 @@ export default function DetailView({
         setTextContextMenu(null)
         return
       }
-      if (item.type === 'html') {
-        onUpdate(item.id, appendRichTextPasteValue(content, pasted))
-        onToast?.('已粘贴到富文本')
-      } else if (textContextMenu?.editing) {
+      if (textContextMenu?.editing) {
         const next = insertTextAtSelection(editContent, pasted, textContextMenu.selectionStart, textContextMenu.selectionEnd)
         setEditContent(next.value)
         requestAnimationFrame(() => textareaRef.current?.setSelectionRange(next.cursor, next.cursor))
+      } else if (item.type === 'html') {
+        onUpdate(item.id, appendRichTextPasteValue(content, pasted), { richText: true })
+        onToast?.('已粘贴到富文本')
       } else {
         setEditContent(appendTextContextPasteValue(content, pasted))
         setIsEditing(true)
@@ -810,7 +828,7 @@ export default function DetailView({
               </div>
             </div>
           )
-        ) : isHtml ? (
+        ) : isHtml && !isEditing ? (
           // 富文本预览：sandbox 隔离渲染，防止脚本注入；等待正文加载完成再挂载，并按文档 key 重建 iframe，规避 Chromium/Electron 改写 srcDoc 竞态导致空白
           <div className="h-full rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-white dark:bg-[#1a1e26]">
             {isSensitive && !showSensitive ? (
