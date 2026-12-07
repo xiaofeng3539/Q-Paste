@@ -171,14 +171,14 @@ if (!process.versions.electron) {
           mobile.focus()
           await until(() => mobile.isFocused() && !main.isFocused())
           await wake()
-          assert.equal(main.isAlwaysOnTop(), true, 'Focus denial must still bring the transfer window above other apps')
+          await until(() => main.isAlwaysOnTop() && isAbove(main, mobile))
           await sleep(2800)
           assert.ok(main.isAlwaysOnTop() && isAbove(main, mobile), 'Transfer window must stay visible if Windows does not grant focus')
 
           mobile.setAlwaysOnTop(true, 'screen-saver')
           await until(() => isAbove(mobile, main))
           await wake()
-          assert.ok(isAbove(main, mobile), 'Another shortcut tap must raise the window above an existing topmost window')
+          await until(() => isAbove(main, mobile))
           main.minimize()
           await until(() => main.isMinimized() && !main.isAlwaysOnTop())
         } finally {
@@ -277,6 +277,44 @@ if (!process.versions.electron) {
       await phone(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`)
       await until(transferVisible)
       assert.equal(main.isAlwaysOnTop(), true, 'bfcache pageshow resume must wake and pin desktop window')
+
+      // Reproduce a hidden clipboard renderer with a valid URL but no rendered UI.
+      await mobile.loadURL('about:blank')
+      main.hide()
+      await pc(`document.getElementById('root').replaceChildren()`)
+      const loadFile = main.loadFile.bind(main)
+      let recovering = false
+      let allowReload
+      const reloadGate = new Promise(resolve => { allowReload = resolve })
+      main.loadFile = async (...args) => {
+        recovering = true
+        await reloadGate
+        return loadFile(...args)
+      }
+      try {
+        const response = await fetch(new URL('/api/open-desktop', transferUrl), {
+          method: 'POST', headers: { Origin: new URL(transferUrl).origin },
+        })
+        assert.equal(response.status, 204)
+        await until(() => recovering)
+        if (main.isVisible()) {
+          const screenshot = await main.webContents.capturePage()
+          fs.writeFileSync(path.join(output, 'blank-popup.png'), screenshot.toPNG())
+        }
+        assert.equal(main.isVisible(), false, 'A window without rendered content must stay hidden while it reloads')
+      } finally {
+        main.loadFile = loadFile
+        allowReload()
+      }
+      await until(transferVisible)
+      await pc(`window.electronAPI.ftSetSetting('fileTransferAutoCopy', false)`)
+      await mobile.loadURL(transferUrl)
+      await until(() => phone(`typeof socket !== 'undefined' && socket.readyState === 1`))
+      await pc(`window.electronAPI.ftSendChatText('白窗恢复后电脑发出的消息')`)
+      await until(() => phone(`chatBox.textContent.includes('白窗恢复后电脑发出的消息')`))
+      await phone(`(() => { textInput.value = '白窗恢复后手机发出的消息'; sendBtn.click() })()`)
+      await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('白窗恢复后手机发出的消息')`))
+      fs.writeFileSync(path.join(output, 'recovered-popup.png'), (await main.webContents.capturePage()).toPNG())
 
       // The switch replaces the renderer that initiated it. Wait for the new page instead of its IPC reply.
       void pc(`window.electronAPI.switchAppMode('floral')`).catch(() => {})

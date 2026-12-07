@@ -224,8 +224,12 @@ describe('局域网弹窗防白屏重绘、就绪等待与 DOM 自愈', () => {
     ]) {
       const broken = createRepaintWindow(badCase)
       const reload = vi.fn(async () => { broken.window.setHealthy() })
-      await expect(ensureWindowContentMounted(broken.window, reload)).resolves.toBe(false)
+      await expect(ensureWindowContentMounted(broken.window, reload, 20)).resolves.toBe(true)
       expect(reload).toHaveBeenCalledTimes(1)
     }
+    const broken = createRepaintWindow({ executeResult: false })
+    const reloadBroken = vi.fn(async () => {})
+    await expect(ensureWindowContentMounted(broken.window, reloadBroken, 20)).resolves.toBe(false)
+    expect(reloadBroken).toHaveBeenCalledTimes(1)
   })
 })

@@ -971,7 +971,6 @@ function restoreMainWindowDefaultSize(): void {
 }
 
 let mainWindowReadyPromise: Promise<void> = Promise.resolve()
-let mainWindowReadySettled = false
 
 function createWindow(): void {
   // 「启动后最小化到系统托盘」：开启时窗口驻留托盘不弹出，关闭时正常显示并前置
@@ -1000,11 +999,9 @@ function createWindow(): void {
   })
   const createdWindow = mainWindow
   installBackNavigationGuard(createdWindow)
-  mainWindowReadySettled = false
   let resolveReadyToShow!: () => void
   mainWindowReadyPromise = new Promise<void>((resolve) => {
     resolveReadyToShow = () => {
-      if (mainWindow === createdWindow) mainWindowReadySettled = true
       resolve()
     }
   })
@@ -1039,7 +1036,7 @@ function createWindow(): void {
   mainWindow.once('ready-to-show', () => {
     resolveReadyToShow()
     if (dbIntegrityIssue) mainWindow?.webContents.send('db:integrity-issue', true)
-    if (startMinimizedToTray) return
+    if (startMinimizedToTray || openingFileTransferPromise) return
     mainWindow?.show()
     mainWindow?.focus()
   })
@@ -2480,19 +2477,6 @@ function queueBatchFileCopy(p: string): void {
 
 let fileTransferPageRequested = false
 let openingFileTransferPromise: Promise<void> | null = null
-let reopenFileTransferQueued = false
-let fileTransferHealthCheckPromise: Promise<void> | null = null
-
-function canFastRaiseFileTransferWindow(window: BrowserWindow | null): window is BrowserWindow {
-  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return false
-  if (resolveAppMode(config.activeMode) === 'floral') return false
-  if (!mainWindowReadySettled) return false
-  if (window.webContents.isLoading()) return false
-  if (window.webContents.isCrashed()) return false
-  const url = window.webContents.getURL()
-  if (!url || url === 'about:blank') return false
-  return true
-}
 
 function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
   if (isQuitting || window.isDestroyed() || window.webContents.isDestroyed()) return
@@ -2513,29 +2497,11 @@ function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
     window.moveTop()
     refreshWindowSurface(window)
   }
-  window.webContents.send('ft:open-page')
-}
-
-function verifyFileTransferWindowHealth(window: BrowserWindow): Promise<void> {
-  if (fileTransferHealthCheckPromise) return fileTransferHealthCheckPromise
-  fileTransferHealthCheckPromise = (async () => {
-    const healthy = await ensureWindowContentMounted(window, () => loadMainModePage(window, 'clipboard'))
-    if (!healthy && !isQuitting && !window.isDestroyed() && window.isVisible() && !window.isMinimized()) {
-      raiseAndShowFileTransferWindow(window)
-    }
-  })().catch((error) => {
-    log.error('Failed to verify file transfer window health:', error)
-  }).finally(() => {
-    fileTransferHealthCheckPromise = null
-  })
-  return fileTransferHealthCheckPromise
 }
 
 async function runOpenFileTransferPage(): Promise<void> {
   if (isQuitting) return
   fileTransferPageRequested = true
-  if (fileTransferHealthCheckPromise) await fileTransferHealthCheckPromise
-  if (isQuitting) return
   if (!mainWindow) createWindow()
   const window = mainWindow!
   if (resolveAppMode(config.activeMode) === 'floral') {
@@ -2554,9 +2520,15 @@ async function runOpenFileTransferPage(): Promise<void> {
     fileTransferPageRequested = false
     return
   }
-  await ensureWindowContentMounted(window, () => loadMainModePage(window, 'clipboard'))
-  if (window.isDestroyed()) {
+  if (!window.webContents.isCrashed()) window.webContents.send('ft:open-page')
+  const mounted = await ensureWindowContentMounted(window, async () => {
+    if (window.isVisible() && !window.isMinimized()) window.hide()
+    fileTransferPageRequested = true
+    await loadMainModePage(window, 'clipboard')
+  })
+  if (!mounted) {
     fileTransferPageRequested = false
+    log.warn('File transfer popup did not render after reload')
     return
   }
   raiseAndShowFileTransferWindow(window)
@@ -2564,24 +2536,9 @@ async function runOpenFileTransferPage(): Promise<void> {
 
 function openFileTransferPage(): Promise<void> {
   if (isQuitting) return Promise.resolve()
-  if (!openingFileTransferPromise && canFastRaiseFileTransferWindow(mainWindow)) {
-    fileTransferPageRequested = true
-    raiseAndShowFileTransferWindow(mainWindow)
-    return verifyFileTransferWindowHealth(mainWindow)
-  }
-  if (openingFileTransferPromise) {
-    reopenFileTransferQueued = true
-    return openingFileTransferPromise
-  }
+  if (openingFileTransferPromise) return openingFileTransferPromise
   openingFileTransferPromise = runOpenFileTransferPage().finally(() => {
     openingFileTransferPromise = null
-    if (reopenFileTransferQueued && !isQuitting) {
-      reopenFileTransferQueued = false
-      void openFileTransferPage().catch((error) => {
-        fileTransferPageRequested = false
-        log.error('Failed to reopen queued file transfer page:', error)
-      })
-    }
   })
   return openingFileTransferPromise
 }

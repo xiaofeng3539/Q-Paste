@@ -150,42 +150,48 @@ export function refreshWindowSurface(
 }
 
 /**
- * 校验主窗口渲染页是否真实挂载出 DOM；若渲染进程崩溃、停留在空白页或根节点为空，则强制重载主界面并等待就绪。
- * 返回 true 表示原本健康无需重载；返回 false 表示已执行自愈重载。
+ * 等到传输界面实际挂载。渲染器异常时重载一次，重载后也必须通过同一检查。
  */
 export async function ensureWindowContentMounted(
   window: RepaintableWindow,
   reloadClipboard: () => Promise<void>,
   timeoutMs = 800,
 ): Promise<boolean> {
-  if (window.isDestroyed() || window.webContents.isDestroyed()) return false
-  const crashed = Boolean(window.webContents.isCrashed?.())
-  const url = window.webContents.getURL?.() ?? ''
-  const badUrl = !url || url === 'about:blank'
-
-  let hasMountedRoot = false
-  if (!crashed && !badUrl && window.webContents.executeJavaScript) {
+  const untilMounted = async () => {
+    if (window.isDestroyed() || window.webContents.isDestroyed() || window.webContents.isCrashed?.()) return false
+    const contents = window.webContents
+    const url = contents.getURL?.()
+    if (!url || url === 'about:blank' || !contents.executeJavaScript) return false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let expired = false
+    const probe = async () => {
+      while (!expired && !window.isDestroyed() && !contents.isDestroyed() && !contents.isCrashed?.()) {
+        const mounted = await contents.executeJavaScript!<boolean>(
+          `(() => {
+            const list = document.querySelector('[data-testid="ft-message-list"]')
+            return Boolean(list && list.getBoundingClientRect().width)
+          })()`,
+        ).catch(() => false)
+        if (mounted) return true
+        if (!expired) await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      return false
+    }
     try {
-      hasMountedRoot = await Promise.race([
-        window.webContents
-          .executeJavaScript<boolean>("Boolean(document.getElementById('root')?.childElementCount)")
-          .then(Boolean)
-          .catch(() => false),
+      return await Promise.race([
+        probe(),
         new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), timeoutMs)
+          timer = setTimeout(() => { expired = true; resolve(false) }, timeoutMs)
         }),
       ])
     } finally {
       if (timer) clearTimeout(timer)
     }
-  } else if (!crashed && !badUrl && !window.webContents.executeJavaScript) {
-    hasMountedRoot = true
   }
 
-  if (hasMountedRoot) return true
-
+  if (await untilMounted()) return true
+  if (window.isDestroyed() || window.webContents.isDestroyed()) return false
   await reloadClipboard()
   await waitForWindowContentReady(window)
-  return false
+  return untilMounted()
 }
