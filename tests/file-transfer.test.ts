@@ -6,7 +6,9 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { FileTransferServer } from '../electron/file-transfer/server'
+import { writeJsonFile } from '../src/main/storage-migration'
 
 const saveDir = join(tmpdir(), `qp-ft-test-${Date.now()}`)
 const tempDir = join(saveDir, 'temp')
@@ -36,15 +38,17 @@ afterAll(() => {
   rmSync(saveDir, { recursive: true, force: true })
 })
 
-function chunkRequest(uploadId: string, idx: number, total: number, data: Buffer, totalSize = 0) {
+function chunkRequest(uploadId: string, idx: number, total: number, data: Buffer, totalSize = 0, options?: {
+  port: number; fileName: string; contentType: string
+}) {
   const form = new FormData()
   form.append('file', new Blob([new Uint8Array(data)]))
   form.append('metadata', JSON.stringify({
     upload_id: uploadId, chunk_index: idx, total_chunks: total,
-    file_name: 'f.bin', sender_id: 'm1', sender_name: 'Mobile',
-    total_size: totalSize, content_type: 'application/octet-stream',
+    file_name: options?.fileName ?? 'f.bin', sender_id: 'm1', sender_name: 'Mobile',
+    total_size: totalSize, content_type: options?.contentType ?? 'application/octet-stream',
   }))
-  return fetch(`http://127.0.0.1:${port}/upload-chunk`, { method: 'POST', body: form })
+  return fetch(`http://127.0.0.1:${options?.port ?? port}/upload-chunk`, { method: 'POST', body: form })
 }
 
 describe('文件传输服务', () => {
@@ -92,14 +96,97 @@ describe('文件传输服务', () => {
     expect((await chunkRequest(id, 1, 3, b)).status).toBe(200)
     expect((await chunkRequest(id, 2, 3, c)).status).toBe(200)
     expect(existsSync(join(tempDir, `.tmp_${id}`))).toBe(false)
-    const file = readdirSync(saveDir).find((f) => f.endsWith('_f.bin'))
+    const file = server.getChatHistory().find(message => message.upload_id === id)?.file_path
     expect(file).toBeDefined()
-    const buf = readFileSync(join(saveDir, file!))
+    const buf = readFileSync(file!)
     expect(buf.length).toBe(2500)
     expect(buf[0]).toBe(65)
     expect(buf[1000]).toBe(66)
     expect(buf[2000]).toBe(67)
   })
+
+  it('按手机发送顺序编号，兼容大小不同、并发写完、重启和已有编号', async () => {
+    const fixture = join(saveDir, 'ordered')
+    const transfers = join(fixture, 'transfers')
+    const seqFile = join(fixture, 'config', 'test.json')
+    mkdirSync(transfers, { recursive: true })
+    mkdirSync(join(fixture, 'config'), { recursive: true })
+    writeFileSync(join(transfers, 'old-photo.jpg'), 'legacy')
+    const createServer = () => new FileTransferServer({
+      getTransfersDir: () => transfers,
+      getTempDir: () => join(fixture, 'temp'),
+      imageSequence: {
+        read: () => existsSync(seqFile) ? JSON.parse(readFileSync(seqFile, 'utf8')).sequence : 0,
+        persist: (sequence) => writeJsonFile(seqFile, { sequence }),
+      },
+      getClipboardText: () => '',
+      getColorMode: () => 'system',
+      getLogoBase64: () => '',
+      onReceiveText: () => {},
+      onFileReceived: () => {},
+      onStatusChange: () => {},
+      onDevicesChange: () => {},
+      onMessage: () => {},
+    })
+    let ordered = createServer()
+    try {
+      let uploadPort = await ordered.start(18874, false, { host: '127.0.0.1' })
+      const makeOptions = (fileName: string, contentType: string) => ({ port: uploadPort, fileName, contentType })
+      const base = `http://127.0.0.1:${uploadPort}`
+      const page = await (await fetch(base)).text()
+      const queueCode = page.slice(page.indexOf('function createUploadQueue('), page.indexOf('// 上传队列结束'))
+      const uploadCode = page.slice(page.indexOf('        async function pollMessages('), page.indexOf('        // ── 获取电脑剪贴板'))
+      const queue = runInNewContext(queueCode + uploadCode + '\ncreateUploadQueue(uploadFile, () => {})', {
+        setTimeout, FormData, AbortSignal, crypto, deviceId: 'test-phone', deviceName: 'Phone',
+        fetch: (url: string, init?: RequestInit) => fetch(new URL(url, base), init), lastId: 0, seenMessages: new Set(),
+      })
+      const formats = [['jpg', 'image/jpeg'], ['png', 'image/png'], ['webp', 'image/webp']]
+      const images = Array.from({ length: 20 }, (_, i) => {
+        const [ext, mime] = formats[i % formats.length]
+        const bytes = Buffer.alloc(i % 2 === 0 ? 512 * 1024 + 17 + i : 400 - i, i + 1)
+        return {
+          bytes, savedName: `${i + 1}.${ext}`,
+          file: new File([new Uint8Array(bytes)], `original-${20 - i}.${ext}`, { type: mime, lastModified: Date.UTC(2000 + (i * 7) % 20, 1) }),
+        }
+      })
+      queue.enqueue(images.slice(0, 12).map(image => image.file))
+      queue.enqueue(images.slice(12).map(image => image.file))
+      await vi.waitFor(() => expect(queue.tasks.map((task: { status: string }) => task.status)).toEqual(Array(20).fill('success')), { timeout: 10000 })
+      const sortNames = process.platform === 'win32'
+        ? (require('koffi') as typeof import('koffi')).load('shlwapi.dll').func('int __stdcall StrCmpLogicalW(str16 left, str16 right)')
+        : new Intl.Collator('en', { numeric: true }).compare
+      expect(readdirSync(transfers).filter(name => /^\d/.test(name)).sort(sortNames)).toEqual(images.map(image => image.savedName))
+      for (const { bytes, savedName } of images) expect(readFileSync(join(transfers, savedName)).equals(bytes), savedName).toBe(true)
+
+      const slow = makeOptions('large.JPG', 'image/jpeg')
+      const fast = makeOptions('small.png', 'image/png')
+      expect((await chunkRequest('slow-photo', 0, 2, Buffer.from('a'), 2, slow)).status).toBe(200)
+      expect(existsSync(join(transfers, '21.JPG'))).toBe(false)
+      expect((await chunkRequest('fast-photo', 0, 1, Buffer.from('c'), 1, fast)).status).toBe(200)
+      expect(readFileSync(join(transfers, '22.png'), 'utf8')).toBe('c')
+      expect(existsSync(join(transfers, '21.JPG'))).toBe(false)
+      expect((await chunkRequest('slow-photo', 1, 2, Buffer.from('b'), 2, slow)).status).toBe(200)
+      expect((await chunkRequest('slow-photo', 1, 2, Buffer.from('b'), 2, slow)).status).toBe(200)
+      expect(readFileSync(join(transfers, '21.JPG'), 'utf8')).toBe('ab')
+
+      ordered.stop()
+      rmSync(join(transfers, '22.png'))
+      ordered = createServer()
+      uploadPort = await ordered.start(18875, false, { host: '127.0.0.1' })
+      expect((await chunkRequest('after-restart', 0, 1, Buffer.from('d'), 1, makeOptions('new.png', 'image/png'))).status).toBe(200)
+      expect(readFileSync(join(transfers, '23.png'), 'utf8')).toBe('d')
+      writeFileSync(join(transfers, '90.jpeg'), 'existing')
+      const form = new FormData()
+      form.append('file', new File(['legacy-upload'], 'legacy-original.webp', { type: 'image/webp' }))
+      expect((await fetch(`http://127.0.0.1:${uploadPort}/upload`, { method: 'POST', body: form })).status).toBe(200)
+      expect(readFileSync(join(transfers, '91.webp'), 'utf8')).toBe('legacy-upload')
+      expect(readFileSync(join(transfers, '90.jpeg'), 'utf8')).toBe('existing')
+      expect(readFileSync(join(transfers, 'old-photo.jpg'), 'utf8')).toBe('legacy')
+
+    } finally {
+      ordered.stop()
+    }
+  }, 15000)
 
   it('PC→手机下载代理支持 Range 206 断点续传，且受配对码保护', async () => {
     mkdirSync(saveDir, { recursive: true })

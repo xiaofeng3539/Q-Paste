@@ -17,6 +17,7 @@ import mobilePageHtml from './mobile-page.html?raw'
 import trustPageHtml from './trust-page.html?raw'
 import { buildThemeCss, modeClass } from './theme'
 import { parseMultipart, readRawBody } from './multipart'
+import { publishNumberedImage, reserveImagePath, type ImageSequence } from './ordered-images'
 import { attachWebSocket, isUpgradeRequest, acceptUpgrade } from './websocket'
 
 export const FILE_TRANSFER_DEFAULT_PORT = 18888
@@ -71,6 +72,7 @@ export interface FtChunkMetadata {
 interface UploadSession {
   meta: FtChunkMetadata
   tempPath: string
+  imagePath?: string
   nextChunk: number
   receivedBytes: number
   completed: boolean
@@ -82,6 +84,7 @@ export interface FileTransferServerCallbacks {
   getTransfersDir: () => string
   /** 未完成上传的临时目录 */
   getTempDir: () => string
+  imageSequence?: ImageSequence
   /** 手机拉取：返回当前 PC 剪贴板纯文本 */
   getClipboardText: () => string | Promise<string>
   /** 页面色深模式：light | dark | system */
@@ -411,8 +414,6 @@ export class FileTransferServer {
   sendFileToClient(filePath: string): FtMessage | null {
     this.touch()
     if (!this.enabled || !this.displayIp || this.displayIp === '0.0.0.0') return null
-    const token = randomUUID()
-    this.sharedFiles.set(token, filePath)
     const lower = filePath.toLowerCase()
     const msgType = isImageName(lower) ? 'image' : isVideoName(lower) ? 'video' : 'file'
     return this.appendMessage('out', msgType, filePath, 'pc', '电脑', filePath)
@@ -672,10 +673,24 @@ export class FileTransferServer {
       else if (part.name === 'sender_name' && part.data.length > 0) senderName = part.data.toString('utf8') || senderName
       else if (part.name === 'file') {
         const fileName = part.filename || 'unknown.txt'
-        const targetPath = this.uniqueSavePath(fileName)
         try {
-          fs.writeFileSync(targetPath, part.data)
-          await this.registerReceivedFile(targetPath, fileName, part.contentType || 'application/octet-stream', senderId, senderName)
+          const imagePath = this.reserveIncomingImage(fileName, part.contentType)
+          const targetPath = imagePath ?? this.uniqueSavePath(fileName)
+          if (imagePath) {
+            const tempDir = this.cb.getTempDir()
+            await fs.promises.mkdir(tempDir, { recursive: true })
+            const tempPath = path.join(tempDir, `.tmp_${randomUUID()}`)
+            try {
+              await fs.promises.writeFile(tempPath, part.data, { flag: 'wx' })
+              await publishNumberedImage(tempPath, imagePath)
+            } finally {
+              await fs.promises.rm(tempPath, { force: true }).catch(console.warn)
+            }
+          } else {
+            fs.writeFileSync(targetPath, part.data)
+          }
+          await this.registerReceivedFile(targetPath, imagePath ? path.basename(imagePath) : fileName,
+            part.contentType || 'application/octet-stream', senderId, senderName)
           success = true
         } catch (err) {
           console.error('[Q-Paste][FT] upload write failed:', err)
@@ -765,8 +780,14 @@ export class FileTransferServer {
         res.writeHead(503).end('Too many incomplete uploads')
         return
       }
+      if (meta.total_size > 0 && (data.length > meta.total_size ||
+        (meta.total_chunks === 1 && data.length !== meta.total_size))) {
+        res.writeHead(400).end('Chunk size does not match upload')
+        return
+      }
       const tempDir = this.cb.getTempDir()
-      session = { meta, tempPath: path.join(tempDir, `.tmp_${key}`), nextChunk: 0, receivedBytes: 0, completed: false, lastActivity: now }
+      const imagePath = this.reserveIncomingImage(meta.file_name, meta.content_type)
+      session = { meta, tempPath: path.join(tempDir, `.tmp_${key}`), imagePath, nextChunk: 0, receivedBytes: 0, completed: false, lastActivity: now }
       this.uploadSessions.set(key, session)
     }
     const original = session.meta
@@ -806,12 +827,14 @@ export class FileTransferServer {
     }
 
     if (isFinal) {
-      const finalPath = await this.finalizeUpload(session.tempPath, original.file_name)
+      const finalPath = session.imagePath ?? await this.finalizeUpload(session.tempPath, original.file_name)
+      if (session.imagePath) await publishNumberedImage(session.tempPath, finalPath)
       session.completed = true
       session.lastActivity = ts()
       // Once committed, a retry must not write the completed file or emit a second receipt.
       try {
-        await this.registerReceivedFile(finalPath, original.file_name, original.content_type || 'application/octet-stream', original.sender_id, original.sender_name, original.upload_id)
+        await this.registerReceivedFile(finalPath, session.imagePath ? path.basename(finalPath) : original.file_name,
+          original.content_type || 'application/octet-stream', original.sender_id, original.sender_name, original.upload_id)
       } catch (err) {
         console.error('[Q-Paste][FT] upload notification failed:', err)
       }
@@ -819,6 +842,11 @@ export class FileTransferServer {
       return
     }
     res.writeHead(200).end('Chunk received')
+  }
+
+  private reserveIncomingImage(fileName: string, contentType?: string): string | undefined {
+    const sequence = this.cb.imageSequence
+    if (sequence) return reserveImagePath(this.cb.getTransfersDir(), sequence, fileName, contentType)
   }
 
   private async finalizeUpload(tempPath: string, fileName: string): Promise<string> {

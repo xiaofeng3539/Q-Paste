@@ -106,10 +106,11 @@ export default function FileTransferChat({ status, localIp }: FileTransferChatPr
   }, [contextMenu])
 
   useEffect(() => {
+    const offMsg = window.electronAPI?.onFtNewMessage(fetchMessages)
     fetchMessages()
     window.electronAPI?.ftGetAppLogo().then(setAppLogo).catch(() => {})
-    const offMsg = window.electronAPI?.onFtNewMessage(fetchMessages)
     return () => {
+      ++messageRequestRef.current
       offMsg?.()
     }
   }, [])
@@ -127,6 +128,8 @@ export default function FileTransferChat({ status, localIp }: FileTransferChatPr
   }, [])
 
   useEffect(() => {
+    setContextMenu(menu => menu && !messages.some(message => message.id === menu.id) ? null : menu)
+    if (!messages.length) setIsUserScrolling(false)
     const hasNew = messages.length > prevMessagesLengthRef.current
     prevMessagesLengthRef.current = messages.length
     if (hasNew && !isUserScrolling) messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })

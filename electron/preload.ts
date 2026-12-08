@@ -220,7 +220,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ftToggle: (enabled: boolean, port?: number) =>
     ipcRenderer.invoke('ft:toggle', enabled, port) as Promise<{ success: boolean; port: number; error?: string }>,
   ftStatus: () => ipcRenderer.invoke('ft:status') as Promise<FtStatus>,
-  ftTakeOpenPageRequest: () => ipcRenderer.invoke('ft:take-open-page-request') as Promise<boolean>,
+  ftTakeOpenPageRequest: (restoreView = false) => ipcRenderer.invoke('ft:take-open-page-request', restoreView) as Promise<boolean>,
+  ftSetChatViewActive: (active: boolean) => ipcRenderer.invoke('ft:set-chat-view-active', active) as Promise<void>,
   onFtOpenPage: (callback: () => void) => {
     const handler = () => callback()
     ipcRenderer.on('ft:open-page', handler)

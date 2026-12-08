@@ -386,15 +386,15 @@ export default function App() {
 
   useEffect(() => {
     if (!isElectron) return
-    const openFileTransfer = () => {
-      void window.electronAPI.ftTakeOpenPageRequest().then((requested) => {
+    const openFileTransfer = (restoreView = false) => {
+      void window.electronAPI.ftTakeOpenPageRequest(restoreView).then((requested) => {
         if (!requested) return
         setFileTransferRequest((current) => current + 1)
         setShowSettings(true)
       }).catch(console.error)
     }
-    const cleanup = window.electronAPI.onFtOpenPage(openFileTransfer)
-    openFileTransfer()
+    const cleanup = window.electronAPI.onFtOpenPage(() => openFileTransfer())
+    openFileTransfer(true)
     return cleanup
   }, [])
 
@@ -1204,6 +1204,7 @@ export default function App() {
       <div className={`relative h-screen overflow-hidden pt-9 qp-canvas ${winRadius}`}>
         <TitleBar />
         <Settings fileTransferRequest={fileTransferRequest} theme={theme} onThemeChange={setTheme} language={language} onLanguageChange={setLanguage} accentColor={accentColor} onAccentChange={(c) => setAccentColor(c as AccentColor)} listDensity={listDensity} onDensityChange={setListDensity} useMonospace={useMonospace} onMonospaceChange={setUseMonospace} directPaste={directPaste} onDirectPasteChange={setDirectPaste} autoHideOnCopy={autoHideOnCopy} onAutoHideChange={setAutoHideOnCopy} shortcuts={shortcuts} onShortcutChange={handleShortcutChange} onBack={() => {
+          if (isElectron) void window.electronAPI.ftSetChatViewActive(false).catch(console.error)
           setShowSettings(false)
           setFileTransferRequest(0)
         }} onToast={showToast} onDataImported={async () => {

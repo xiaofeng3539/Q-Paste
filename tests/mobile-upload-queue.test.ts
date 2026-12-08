@@ -95,11 +95,24 @@ describe('系统相册确认后直接发送', () => {
       if (chunks.length === 2) throw new Error('连接中断')
       return new Response('ok')
     })
-    const task = { name: 'photo.jpg', file: new File([new Uint8Array(512 * 1024 + 1)], 'photo.jpg') }
+    const task = { name: 'photo.jpg', file: new File([new Uint8Array(2 * 512 * 1024 + 1)], 'photo.jpg') }
     await expect(send(task, () => {})).rejects.toThrow('连接中断')
     await send(task, () => {})
-    expect(chunks.map(chunk => chunk.index)).toEqual([0, 1, 1])
+    expect(chunks.map(chunk => chunk.index)).toEqual([0, 1, 1, 2])
     expect(new Set(chunks.map(chunk => chunk.id)).size).toBe(1)
+  })
+
+  it('重开桌面会话清掉回执时，仍用原上传 ID 确认最后一个分块', async () => {
+    const sentIds: string[] = []
+    const send = makeSender(async (url, options) => {
+      if (String(url).startsWith('/poll')) return new Response('[]')
+      sentIds.push(JSON.parse((options!.body as FormData).get('metadata') as string).upload_id)
+      if (sentIds.length === 1) throw new Error('完成响应丢失')
+      return new Response('Upload complete')
+    })
+    await send({ file: new File(['final'], 'photo.jpg', { type: 'image/jpeg' }) }, () => {})
+    expect(sentIds).toHaveLength(2)
+    expect(sentIds[0]).toBe(sentIds[1])
   })
 
   it('一次确认后全部按原顺序入队，单图兼容，取消选择不入队', () => {

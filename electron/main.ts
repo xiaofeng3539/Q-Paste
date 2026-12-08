@@ -124,6 +124,7 @@ interface AppConfig {
   /** 局域网文件传输（手机 ↔ PC）：服务配置 */
   fileTransferEnabled?: boolean
   fileTransferPort?: number
+  fileTransferImageSequence?: number
   fileTransferPath?: string
   /** 绑定的网卡 IP（空 = 全部接口 0.0.0.0） */
   fileTransferBindIp?: string
@@ -1051,10 +1052,18 @@ function createWindow(): void {
   }
   mainWindow.on('show', () => {
     setClipboardPollRate(500)
+    resumeFileTransferView(createdWindow)
     refreshMainWindow()
   })
-  mainWindow.on('restore', () => refreshMainWindow())
-  mainWindow.on('hide', () => setClipboardPollRate(1500))
+  mainWindow.on('restore', () => {
+    resumeFileTransferView(createdWindow)
+    refreshMainWindow()
+  })
+  mainWindow.on('minimize', () => { fileTransferViewHidden = true })
+  mainWindow.on('hide', () => {
+    fileTransferViewHidden = true
+    setClipboardPollRate(1500)
+  })
   mainWindow.on('blur', () => {
     setTimeout(() => rememberPreviousForegroundWindow(), 60)
   })
@@ -1075,6 +1084,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('closed', () => {
+    fileTransferViewActive = false
     resolveReadyToShow()
     if (clipboardMonitoring) stopClipboardMonitor()
     mainWindow = null
@@ -1153,6 +1163,7 @@ async function switchAppMode(window: BrowserWindow, requestedMode: unknown, requ
       config.qPasteDeleteShortcut = requestedDeleteShortcut.trim()
     }
     config.activeMode = mode
+    if (mode === 'floral') fileTransferViewActive = false
     saveConfig()
     return { success: true }
   } catch (error) {
@@ -2477,6 +2488,21 @@ function queueBatchFileCopy(p: string): void {
 
 let fileTransferPageRequested = false
 let openingFileTransferPromise: Promise<void> | null = null
+let fileTransferViewActive = false
+let fileTransferViewHidden = false
+
+function beginFileTransferView(window: BrowserWindow): void {
+  fileTransferViewActive = true
+  fileTransferViewHidden = false
+  ftServer.clearChatHistory()
+  if (!window.webContents.isCrashed()) window.webContents.send('ft:new-message')
+}
+
+function resumeFileTransferView(window: BrowserWindow): void {
+  if (!fileTransferViewHidden) return
+  fileTransferViewHidden = false
+  if (fileTransferViewActive && !openingFileTransferPromise) beginFileTransferView(window)
+}
 
 function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
   if (isQuitting || window.isDestroyed() || window.webContents.isDestroyed()) return
@@ -2501,13 +2527,16 @@ function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
 
 async function runOpenFileTransferPage(): Promise<void> {
   if (isQuitting) return
+  const reopen = !fileTransferViewActive || !mainWindow?.isVisible() || mainWindow.isMinimized()
   fileTransferPageRequested = true
   if (!mainWindow) createWindow()
   const window = mainWindow!
+  if (reopen) beginFileTransferView(window)
   if (resolveAppMode(config.activeMode) === 'floral') {
     const result = await switchAppMode(window, 'clipboard')
     if (!result.success) {
       fileTransferPageRequested = false
+      fileTransferViewActive = false
       return
     }
   }
@@ -2552,6 +2581,14 @@ const ftServer = new FileTransferServer({
   },
   getTransfersDir: ftSaveDir,
   getTempDir: () => getStorageLayoutOrThrow().tempDir,
+  imageSequence: process.platform === 'win32' ? {
+    read: () => config.fileTransferImageSequence ?? 0,
+    persist: (value) => {
+      const nextConfig = { ...config, fileTransferImageSequence: value }
+      writeJsonFile(configPath, nextConfig)
+      config = nextConfig
+    },
+  } : undefined,
   getClipboardText: () => clipboard.readText(),
   getColorMode: () => 'system',
   getLogoBase64: ftLogoBase64,
@@ -2632,10 +2669,19 @@ ipcMain.handle('ft:toggle', async (_event, enabled: boolean, port?: number): Pro
 })
 
 ipcMain.handle('ft:status', (): FtStatus => ftServer.status)
-ipcMain.handle('ft:take-open-page-request', (event) => {
-  if (event.sender !== mainWindow?.webContents || !fileTransferPageRequested) return false
+ipcMain.handle('ft:take-open-page-request', (event, restoreView?: boolean) => {
+  if (event.sender !== mainWindow?.webContents) return false
+  if (!fileTransferPageRequested) return restoreView === true && fileTransferViewActive
   fileTransferPageRequested = false
   return true
+})
+ipcMain.handle('ft:set-chat-view-active', (event, active: boolean) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return
+  if (active === true) {
+    if (!fileTransferViewActive) beginFileTransferView(mainWindow)
+  } else {
+    fileTransferViewActive = false
+  }
 })
 ipcMain.handle('ft:get-available-ips', () => getAvailableIps())
 ipcMain.handle('ft:set-display-ip', (_event, ip: string) => ftServer.setDisplayIp(ip))
@@ -3043,7 +3089,10 @@ if (!gotTheLock) {
       })
       if (!inside) return new Response('Forbidden', { status: 403 })
       const range = request.headers.get('Range')
-      return net.fetch(pathToFileURL(filePath).toString(), { headers: range ? { Range: range } : undefined })
+      const response = await net.fetch(pathToFileURL(filePath).toString(), { headers: range ? { Range: range } : undefined })
+      const headers = new Headers(response.headers)
+      headers.set('Cache-Control', 'no-store')
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
     })
 
     // 非关键服务错峰初始化：首窗可交互后再启动，不拖慢冷启动

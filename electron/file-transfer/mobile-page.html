@@ -1090,6 +1090,7 @@
             });
             task.attempt ??= startAttempt();
             let restarted = false;
+            let finalChunkRetried = false;
             while (task.attempt.nextChunk < totalChunks) {
                 const i = task.attempt.nextChunk;
                 const formData = new FormData();
@@ -1111,6 +1112,11 @@
                     if (i === totalChunks - 1) {
                         try { await confirmUpload(task); } catch (_) {}
                         if (task.receipt) return;
+                        if (!finalChunkRetried) {
+                            // A new desktop chat can clear the receipt before polling. The same upload ID is safe to retry.
+                            finalChunkRetried = true;
+                            continue;
+                        }
                     }
                     throw error;
                 }

@@ -15,6 +15,13 @@ if (!process.versions.electron) {
     assert.equal(run.status, 0, `${run.error || ''}\n${run.stdout}\n${run.stderr}`)
     console.log(run.stdout.split('\n').filter(line => line.startsWith('LAN HTTP verified:')).join('\n'))
     assert.equal(JSON.parse(fs.readFileSync(path.join(output, 'result.json'))).passed, true)
+    if (process.platform === 'win32') {
+      const restart = require('node:child_process').spawnSync(require('electron'), [__filename], {
+        env: { ...env, QPASTE_HISTORY_RESTART: '1' }, encoding: 'utf8', windowsHide: true, timeout: 20000,
+      })
+      assert.equal(restart.status, 0, `${restart.error || ''}\n${restart.stdout}\n${restart.stderr}`)
+      assert.equal(fs.readFileSync(path.join(output, 'sequence-after-restart.txt'), 'utf8'), '21.png')
+    }
     console.log(`History UI evidence: ${output}`)
   })
 } else {
@@ -58,11 +65,27 @@ if (!process.versions.electron) {
       const response = await fetch(`http://${lan.ip}:${lan.port}/`)
       assert.equal(response.status, 200)
       console.log(`LAN HTTP verified: http://${lan.ip}:${lan.port}/; candidates: ${ips.join(', ')}`)
-      await pc(`window.electronAPI.ftSendChatText('电脑历史消息')`)
-      const oldId = await pc(`(await window.electronAPI.ftGetChatHistory()).at(-1).id`)
+      if (process.env.QPASTE_HISTORY_RESTART === '1') {
+        const directory = await pc('window.electronAPI.ftGetActivePath()')
+        const bytes = fs.readFileSync(path.join(directory, '20.png'))
+        fs.unlinkSync(path.join(directory, '20.png'))
+        const form = new FormData()
+        form.append('file', new Blob([bytes], { type: 'image/png' }), 'original.png')
+        const upload = await fetch(`http://${lan.ip}:${lan.port}/upload`, { method: 'POST', body: form })
+        assert.equal(upload.status, 200)
+        assert.deepEqual(fs.readFileSync(path.join(directory, '21.png')), bytes)
+        assert.equal(fs.existsSync(path.join(directory, '20.png')), false)
+        fs.writeFileSync(path.join(output, 'sequence-after-restart.txt'), '21.png')
+        app.exit(0)
+        return
+      }
+      await pc(`window.electronAPI.ftSendChatText('打开前的旧消息')`)
       await pc(`document.querySelector('button[title="设置"]').click()`)
       await until(() => pc(`Boolean([...document.querySelectorAll('button')].find(el=>el.textContent.trim()==='局域网文件传输'))`))
       await pc(`[...document.querySelectorAll('button')].find(el=>el.textContent.trim()==='局域网文件传输').click()`)
+      await until(() => pc(`Boolean(document.querySelector('[data-testid="ft-message-list"]')) && (await window.electronAPI.ftGetChatHistory()).length === 0`))
+      await pc(`window.electronAPI.ftSendChatText('电脑历史消息')`)
+      const oldId = await pc(`(await window.electronAPI.ftGetChatHistory()).at(-1).id`)
       await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('电脑历史消息')`))
       // Message-specific actions must survive event bubbling to the list menu.
       await pc(`document.querySelector('[data-testid="ft-message-list"] .select-text').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:300,clientY:200}))`)
@@ -316,6 +339,46 @@ if (!process.versions.electron) {
       await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('白窗恢复后手机发出的消息')`))
       fs.writeFileSync(path.join(output, 'recovered-popup.png'), (await main.webContents.capturePage()).toPNG())
 
+      const chatHistory = () => pc('window.electronAPI.ftGetChatHistory()')
+      const postUpload = (chunkIndex, content) => {
+        const body = new FormData()
+        body.append('file', new Blob([content]))
+        body.append('metadata', JSON.stringify({
+          upload_id: 'chat-session-file', chunk_index: chunkIndex, total_chunks: 2, file_name: 'session.txt',
+          sender_id: 'session-test', sender_name: 'Phone', total_size: 6,
+        }))
+        return fetch(new URL('/upload-chunk', transferUrl), { method: 'POST', body })
+      }
+      assert.equal((await postUpload(0, 'abc')).status, 200)
+      main.hide()
+      const reopen = () => fetch(new URL('/api/open-desktop', transferUrl), {
+        method: 'POST', headers: { Origin: new URL(transferUrl).origin },
+      })
+      assert.equal((await reopen()).status, 204)
+      await until(transferVisible)
+      assert.deepEqual(await chatHistory(), [])
+      assert.equal((await postUpload(1, 'def')).status, 200)
+      const file = await until(async () => (await chatHistory()).find(message => message.upload_id === 'chat-session-file'))
+      assert.equal(fs.readFileSync(file.file_path, 'utf8'), 'abcdef')
+      await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('session.txt')`))
+
+      // Renderer reload and a phone page reconnect must preserve the same open chat.
+      main.reload()
+      await until(() => !main.webContents.isLoading())
+      await until(transferVisible)
+      await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('session.txt')`))
+      await mobile.reload()
+      await until(() => phone(`typeof socket !== 'undefined' && socket.readyState === 1`))
+      assert.equal((await reopen()).status, 204)
+      assert.ok((await chatHistory()).some(message => message.id === file.id))
+      await pc(`window.electronAPI.ftSendChatText('本次会话继续发送')`)
+      await until(() => pc(`document.querySelector('[data-testid="ft-message-list"]')?.textContent.includes('本次会话继续发送')`))
+      main.minimize()
+      main.restore()
+      await until(async () => await transferVisible() && (await chatHistory()).length === 0)
+      assert.equal(fs.readFileSync(file.file_path, 'utf8'), 'abcdef')
+      assert.equal(await (await fetch(new URL(file.content, transferUrl))).text(), 'abcdef')
+
       // The switch replaces the renderer that initiated it. Wait for the new page instead of its IPC reply.
       void pc(`window.electronAPI.switchAppMode('floral')`).catch(() => {})
       await until(() => main.webContents.getURL().includes('/dist/floral/index.html') && !main.webContents.isLoading())
@@ -329,6 +392,45 @@ if (!process.versions.electron) {
       assert.ok(wakeFromFloralMs < 2500, `Waking from hidden floral mode took ${wakeFromFloralMs}ms (expected < 2500ms without did-stop-loading stall)`)
       await until(transferAtBottom)
       assert.equal(mobile.webContents.getURL(), transferUrl)
+
+      if (process.platform === 'win32') {
+        const expected = await phone(`(async () => {
+          const formats = [['jpg', 'image/jpeg'], ['png', 'image/png'], ['webp', 'image/webp']]
+          const files = []
+          const names = []
+          for (let i = 0; i < 20; i++) {
+            const [extension, mime] = formats[i % formats.length]
+            const canvas = document.createElement('canvas')
+            canvas.width = 100 + i * 23
+            canvas.height = 40 + (i * 17) % 100
+            const context = canvas.getContext('2d')
+            context.fillStyle = 'hsl(' + i * 17 + ' 70% 45%)'
+            context.fillRect(0, 0, canvas.width, canvas.height)
+            context.fillStyle = 'white'
+            context.fillText(String(i + 1), 10, 20)
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, mime))
+            if (blob.type !== mime) throw new Error('Unexpected canvas image format')
+            files.push(new File([blob], 'phone-photo-' + (20 - i) + '.' + extension, { type: mime, lastModified: Date.UTC(2010 + (i * 7) % 13, 1) }))
+            names.push((i + 1) + '.' + extension)
+          }
+          uploadQueue.enqueue(files.slice(0, 12))
+          uploadQueue.enqueue(files.slice(12))
+          return names
+        })()`)
+        await until(() => phone(`uploadQueue.tasks.length === 20 && uploadQueue.tasks.every(task => task.status === 'success')`))
+        const directory = await pc('window.electronAPI.ftGetActivePath()')
+        const names = fs.readdirSync(directory).filter(name => /^\d+\.(jpg|png|webp)$/.test(name))
+        assert.deepEqual(names.sort(new Intl.Collator('en', { numeric: true }).compare), expected)
+        const stored = JSON.parse(fs.readFileSync(path.join(path.dirname(directory), 'config', 'q-paste-config.json'), 'utf8'))
+        assert.equal(stored.fileTransferImageSequence, 20)
+        await until(() => pc(`[...document.querySelectorAll('[data-testid="ft-message-list"] img')].some(img => img.src.startsWith('ft-file:') && img.complete && img.naturalWidth > 0)`))
+        main.hide()
+        assert.equal((await reopen()).status, 204)
+        await until(async () => await transferVisible() && (await chatHistory()).length === 0)
+        await until(() => pc(`document.querySelector('[data-testid="ft-message-list"] img[src^="ft-file:"]') === null`))
+        for (const name of expected) assert.equal(fs.existsSync(path.join(directory, name)), true)
+        console.log(`Image order verified: ${directory}`)
+      }
 
       fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify({ passed: true, appRoot: root }))
       app.exit(0)

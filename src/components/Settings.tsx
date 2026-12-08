@@ -627,7 +627,12 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
           {menuItems.map((item) => (
             <button
               key={item.key}
-              onClick={() => setActiveMenu(item.key)}
+              onClick={() => {
+                if (item.key !== activeMenu) {
+                  void window.electronAPI?.ftSetChatViewActive(item.key === 'fileTransfer').catch(console.error)
+                  setActiveMenu(item.key)
+                }
+              }}
               style={activeMenu === item.key ? { backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)' } : undefined}
               className={cn(
                 'w-[calc(100%-16px)] mx-2 flex items-center gap-2.5 px-3 py-2 text-left text-[13px] rounded-lg transition-all',

@@ -144,7 +144,8 @@ export interface ElectronAPI {
   ftToggle: (enabled: boolean, port?: number) => Promise<{ success: boolean; port: number; error?: string }>
   ftStatus: () => Promise<FtStatus>
   ftGetSettings: () => Promise<FtSettings>
-  ftTakeOpenPageRequest: () => Promise<boolean>
+  ftTakeOpenPageRequest: (restoreView?: boolean) => Promise<boolean>
+  ftSetChatViewActive: (active: boolean) => Promise<void>
   onFtOpenPage: (callback: () => void) => () => void
   ftSetSetting: (key: 'fileTransferAutoOpen' | 'fileTransferAutoClose' | 'fileTransferAutoCopy' | 'fileTransferBindIp', value: boolean | string) => Promise<boolean>
   ftGetAvailableIps: () => Promise<string[]>
