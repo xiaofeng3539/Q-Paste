@@ -1,5 +1,18 @@
 import type { CloudBackupResult, CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from './main/sync/types'
 
+export interface StorageFolders {
+  root: string
+  messages: string
+  images: string
+  transfers: string
+  data: string
+  cache: string
+  logsAndBackups: string
+}
+
+export type StorageCategory = Exclude<keyof StorageFolders, 'root'>
+export type StorageUsage = Record<StorageCategory, number | null>
+
 /* ── 局域网文件传输（移植自 Tiez） ── */
 
 export interface FtMessage {
@@ -86,7 +99,7 @@ export interface ElectronAPI {
   reorderItems: (order: number[]) => Promise<boolean>
   vaultReorderItems: (order: number[]) => Promise<boolean>
   getItemCount: () => Promise<number>
-  getStorageUsage: () => Promise<{ textBytes: number; imageBytes: number; totalBytes: number }>
+  getStorageUsage: () => Promise<StorageUsage>
   writeText: (text: string) => Promise<boolean>
   readText: () => Promise<string>
   writeImage: (dataUrl: string) => Promise<boolean>
@@ -115,10 +128,10 @@ export interface ElectronAPI {
   getShortcut: () => Promise<string>
   updateShortcut: (newShortcut: string) => Promise<{ success: boolean; shortcut: string }>
   selectDirectory: () => Promise<{ canceled: boolean; path: string | null }>
-  openFolder: (dirPath: string) => Promise<void>
+  openFolder: (dirPath: string) => Promise<string>
   changeStoragePath: (newPath: string) => Promise<{ success: boolean; error?: string }>
   getConfigPath: () => Promise<string>
-  getStorageFolders: () => Promise<{ root: string; transfers: string; exports: string; logs: string }>
+  getStorageFolders: () => Promise<StorageFolders>
   getRetention: () => Promise<{ retentionDays: number | 'forever'; maxRecords: number }>
   setRetention: (settings: { retentionDays?: number | 'forever'; maxRecords?: number }) => Promise<{ success: boolean }>
   getCaptureRules: () => Promise<{ ignorePatterns: string[]; dedupeOnCapture: boolean; maxCaptureKb: number }>

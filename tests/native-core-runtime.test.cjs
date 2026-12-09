@@ -33,7 +33,7 @@ if (!process.versions.electron) {
     assert.ok(fs.existsSync(path.join(output, 'verified')))
   })
 } else {
-  const { app, BrowserWindow, clipboard, ClipboardItem, dialog, nativeImage } = require('electron')
+  const { app, BrowserWindow, clipboard, ClipboardItem, dialog, nativeImage, shell } = require('electron')
   const { DatabaseSync } = require('node:sqlite')
   const { pathToFileURL } = require('node:url')
   const output = process.env.QPASTE_NATIVE_OUTPUT
@@ -46,6 +46,13 @@ if (!process.versions.electron) {
   const getPath = app.getPath.bind(app)
   app.getPath = (key) => key === 'documents' ? output : getPath(key)
   dialog.showSaveDialog = async () => ({ canceled: false, filePath: snapshot })
+  const openPath = shell.openPath.bind(shell)
+  const opened = []
+  shell.openPath = async (folder) => {
+    const error = process.env.QPASTE_TEST_OPEN_EXPLORER ? await openPath(folder) : ''
+    opened.push({ folder, error })
+    return error
+  }
 
   // Deliver real window messages with a fake clipboard payload so the user's clipboard stays private and intact.
   let reads = 0
@@ -72,7 +79,13 @@ if (!process.versions.electron) {
       await until(() => js('Boolean(window.electronAPI)'), 'preload')
       await until(() => reads > 0, 'clipboard seed')
       assert.equal(await js('window.electronAPI.getItemContent(7)'), '旧库内容')
-      assert.ok(fs.existsSync(path.join(output, 'data', 'database', 'backups', 'q-paste.pre-native.db')))
+      const folders = await js('window.electronAPI.getStorageFolders()')
+      assert.ok(fs.existsSync(path.join(folders.logsAndBackups, '数据库备份', '目录升级前.db')))
+      assert.ok(fs.existsSync(path.join(output, 'data', 'database', 'q-paste.db')))
+      assert.ok(fs.existsSync(path.join(folders.root, '存储目录说明.txt')))
+      const oldTxt = path.join(folders.messages, '2026', '11', '2026-11-01.txt')
+      await until(() => fs.existsSync(oldTxt), 'old daily text')
+      assert.match(fs.readFileSync(oldTxt, 'utf8'), /12:00:00[\s\S]+旧库内容/)
       const before = reads
       await sleep(1700)
       assert.equal(reads, before, 'Windows should wait for notifications')
@@ -91,8 +104,11 @@ if (!process.versions.electron) {
       const png = nativeImage.createFromPath(path.join(workspace, 'build', 'icon.png')).toPNG()
       const image = await capture({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) }, (item) => item.type === 'image')
       assert.equal(await js(`window.electronAPI.getItemContent(${image.id})`), 'data:image/png;base64,' + png.toString('base64'))
-      const live = new DatabaseSync(path.join(output, 'data', 'database', 'q-paste.db'))
+      const live = new DatabaseSync(path.join(folders.data, '数据库', 'q-paste.db'))
       try {
+        const { content } = live.prepare('SELECT content FROM items WHERE id = ?').get(image.id)
+        assert.match(content, /^images\/\d{4}\/\d{2}\/\d{4}-\d{2}-\d{2}_/)
+        assert.deepEqual(fs.readFileSync(path.join(folders.images, content.slice('images/'.length))), png)
         live.exec('BEGIN IMMEDIATE')
         for (const text of ['忙时复制一', '忙时复制二', '忙时复制三']) {
           const previousReads = reads
@@ -110,6 +126,7 @@ if (!process.versions.electron) {
       const longText = { type: 'text', content: 'x'.repeat(70_000), preview: '大文本', charCount: 70_000, storageSize: 70_000, createdAt: '2026-11-21 12:00:00' }
       const longItem = await js(`window.electronAPI.insertItem(${JSON.stringify(longText)})`)
       assert.ok(longItem.id)
+      assert.deepEqual(await js('window.electronAPI.searchLocalItems([7], "旧库内容")'), [7])
       assert.equal(await js(`window.electronAPI.writeFiles([${JSON.stringify(file)}])`), true)
       assert.equal(await (await entries[0].getType('text/uri-list')).text(), pathToFileURL(file).href)
       assert.equal((await js('window.electronAPI.exportDb()')).success, true)
@@ -119,6 +136,18 @@ if (!process.versions.electron) {
         const { content } = db.prepare('SELECT content FROM items WHERE id = ?').get(longItem.id)
         assert.equal(fs.readFileSync(path.join(snapshot + '.texts', path.basename(content)), 'utf8'), longText.content)
       } finally { db.close() }
+      assert.equal(await js(`document.querySelector('button[title="设置"]').click() ?? true`), true)
+      await until(() => js(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === '存储管理')?.click() ?? document.body.textContent.includes('查找已保存内容')`), 'storage settings')
+      await until(() => js(`document.body.textContent.includes(${JSON.stringify(folders.messages)})`), 'storage paths')
+      const usage = await js('window.electronAPI.getStorageUsage()')
+      assert.ok(usage.messages > 0 && usage.images >= png.length)
+      for (const folder of [folders.messages, folders.images, folders.transfers]) {
+        await js(`[...document.querySelectorAll('p')].find(p => p.textContent === ${JSON.stringify(folder)}).parentElement.parentElement.querySelector('button').click()`)
+        await until(() => opened.some(result => result.folder === folder), 'open ' + folder)
+      }
+      assert.deepEqual(opened, [folders.messages, folders.images, folders.transfers].map(folder => ({ folder, error: '' })))
+      await js(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === '搜索剪贴板历史').click()`)
+      await until(() => js(`document.activeElement?.id === 'history-search'`), 'focus existing history search')
       fs.writeFileSync(path.join(output, 'verified'), 'ok')
       app.quit()
     } catch (error) { console.error(error); app.exit(1) }

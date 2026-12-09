@@ -14,8 +14,11 @@ import { verifyWebDav } from '../src/main/sync/WebDavService'
 import type { CloudBackupResult, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
 import { FileTransferServer, getAvailableIps, guessMime, FILE_TRANSFER_DEFAULT_PORT, type FtStatus } from './file-transfer/server'
 import { ensureWindowContentMounted, pinFileTransferPopupWindow, refreshWindowSurface, waitForWindowContentReady } from './file-transfer/popup-topmost'
-import { ensureStorageLayout, getStorageLayout, type StorageLayout } from '../src/main/storage-layout'
-import { prepareStorageRoot, stageStorageMigration, writeJsonFile, writeStorageRootPointer } from '../src/main/storage-migration'
+import { getStorageLayout, writeStorageGuide, type StorageLayout } from '../src/main/storage-layout'
+import { prepareReadableStorage, rebaseReceivedFiles, stageStorageMigration, writeJsonFile, writeStorageRootPointer } from '../src/main/storage-migration'
+import { decodeHistoryImage, existingImageFile, imageFile, imageReference, isManagedHistoryImage, writeHistoryImage } from '../src/main/history-images'
+import { prepareTextArchive } from '../src/main/text-archive'
+import type { StorageFolders, StorageUsage } from '../src/types'
 import { cleanupStaleTempFiles } from '../src/main/temp-cleanup'
 import { resolveAppMode, type AppMode } from '../src/lib/app-mode'
 import { persistClipboardCapture, type ClipboardCapture } from '../src/main/clipboard-capture'
@@ -246,39 +249,12 @@ function getOcrConfig(): { langPath: string; workerPath: string; corePath: strin
   }
 }
 
-// ── 图片落盘：DB 只存相对路径（images/xxx.png），避免 SQLite 存 base64 无限膨胀 ──
-
-/** 图片目录（数据目录下） */
 function getImagesDir(): string {
   return getStorageLayoutOrThrow().imagesDir
 }
 
-/** 保存 dataURL 图片到磁盘，返回相对路径（如 images/img_xxx.png）；失败返回 null */
-function saveImageToDisk(data: string | Buffer, hash: string, format = 'png'): string | null {
-  try {
-    const m = typeof data === 'string' ? data.match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i) : null
-    if (typeof data === 'string' && !m) return null
-    const ext = m ? (m[1].toLowerCase() === 'jpeg' || m[1].toLowerCase() === 'jpg' ? 'jpg' : 'png') : format
-    const dir = getImagesDir()
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    // hash 含冒号（长度:值），文件名为安全字符：仅保留字母数字
-    const safeHash = hash.replace(/[^a-zA-Z0-9]/g, '')
-    const name = `img_${Date.now()}_${safeHash}.${ext}`
-    fs.writeFileSync(path.join(dir, name), typeof data === 'string' ? Buffer.from(m![2], 'base64') : data)
-    return `images/${name}`
-  } catch (err) {
-    console.error('[Q-Paste] 图片落盘失败:', err)
-    return null
-  }
-}
-
-/** 从相对路径解析磁盘绝对路径（防路径穿越：仅允许 images 目录内） */
-function resolveImagePath(relPath: string): string | null {
-  if (!relPath || relPath.startsWith('data:')) return null
-  const dir = path.resolve(getImagesDir())
-  const abs = path.resolve(dir, relPath.replace(/^images[\\/]/, ''))
-  if (!abs.startsWith(dir + path.sep)) return null
-  return fs.existsSync(abs) ? abs : null
+function resolveImagePath(reference: string): string | null {
+  return existingImageFile(getStorageLayoutOrThrow(), reference)
 }
 
 function rememberPreviousForegroundWindow(): void {
@@ -380,9 +356,9 @@ function cleanupOrphanImages(): void {
   const dir = getImagesDir()
   if (!fs.existsSync(dir)) return
   const layout = getStorageLayoutOrThrow()
-  let files: string[], kept: Set<string>
+  let files: fs.Dirent[], kept: Set<string>
   try {
-    files = fs.readdirSync(dir)
+    files = fs.readdirSync(dir, { withFileTypes: true, recursive: true })
     kept = new Set(db.exec("SELECT content FROM items WHERE type = 'image'")[0].values.map(([content]) => String(content)))
     const queued = path.join(layout.databaseDir, 'pending-inserts.json')
     if (fs.existsSync(queued)) {
@@ -390,21 +366,41 @@ function cleanupOrphanImages(): void {
       for (const item of items) if (item.type === 'image') kept.add(item.content)
     }
   } catch { return }
-  for (const f of files) {
-    if (!f.startsWith('img_')) continue
-    const rel = `images/${f}`
-    if (!kept.has(rel) && !pendingHistoryImages.has(rel)) {
-      try { fs.unlinkSync(path.join(dir, f)) } catch { /* 忽略删除失败 */ }
+  for (const file of files) {
+    if (!file.isFile() || !isManagedHistoryImage(file.name)) continue
+    const absolute = path.join(file.parentPath, file.name)
+    const reference = 'images/' + path.relative(dir, absolute).split(path.sep).join('/')
+    if (!kept.has(reference) && !pendingHistoryImages.has(reference)) {
+      try { fs.unlinkSync(absolute) } catch { /* 忽略删除失败 */ }
     }
   }
+}
+
+let textArchiveTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleTextArchive(delay = 3000): void {
+  if (isQuitting || textArchiveTimer) return
+  textArchiveTimer = setTimeout(async () => {
+    let more = false
+    try {
+      if (!isQuitting && !storageMigrationInProgress && db?.exec('SELECT 1 FROM text_archive_pending LIMIT 1')[0].values.length) {
+        more = await runDatabaseTask({ kind: 'text-archive', layout: getStorageLayoutOrThrow() })
+      }
+    } catch (error) {
+      log.warn('无法更新文字消息 TXT:', error)
+    } finally {
+      textArchiveTimer = undefined
+      scheduleTextArchive(more ? 50 : 3000)
+    }
+  }, delay)
+  textArchiveTimer.unref()
 }
 
 async function initDatabase(): Promise<void> {
   const userDataPath = app.getPath('userData')
   const legacyConfigPath = path.join(userDataPath, 'q-paste-config.json')
   const pointerPath = path.join(userDataPath, 'q-paste-storage-root.json')
-  const prepared = prepareStorageRoot({ pointerPath, legacyConfigPath, userDataPath })
-  storageLayout = prepared.layout
+  storageLayout = await prepareReadableStorage({ pointerPath, legacyConfigPath, userDataPath, downloadsPath: app.getPath('downloads') })
   configPath = storageLayout.configPath
   loadConfig()
   config.storagePath = storageLayout.rootDir
@@ -416,7 +412,6 @@ async function initDatabase(): Promise<void> {
     } catch (error) { log.error('Failed to copy existing Floral data:', error) }
   }
   dbPath = storageLayout.dbPath
-  ensureStorageLayout(storageLayout)
   const recovery = await runDatabaseTask({ kind: 'open', layout: storageLayout })
   if (recovery === 'damaged' || recovery === 'recovered') {
     dbIntegrityIssue = true
@@ -491,6 +486,7 @@ async function initDatabase(): Promise<void> {
     db!.run('CREATE INDEX IF NOT EXISTS idx_items_history_order ON items (sort_order DESC, created_at DESC, id DESC)')
     db!.run('CREATE INDEX IF NOT EXISTS idx_items_vault_order ON items (vault_sort_order DESC, created_at DESC, id DESC) WHERE is_pinned = 1')
 
+    prepareTextArchive(db!)
     db!.run('PRAGMA user_version = 1')
   })
 
@@ -519,7 +515,7 @@ async function initDatabase(): Promise<void> {
     console.error('[Q-Paste] 待写队列补录失败（原队列保留）:', err)
   }
 
-  if (prepared.isNewPointer) writeStorageRootPointer(pointerPath, storageLayout.rootDir)
+  scheduleTextArchive(0)
 }
 
 /**
@@ -528,22 +524,17 @@ async function initDatabase(): Promise<void> {
  */
 function migrateLegacyImages(): void {
   if (!db) return
-  const stmt = db.prepare(
-    "SELECT id, content FROM items WHERE type = 'image' AND content LIKE 'data:%'"
-  )
-  const ids: number[] = []
-  const contents: string[] = []
+  const layout = getStorageLayoutOrThrow()
+  const stmt = db.prepare("SELECT id, content, created_at FROM items WHERE type = 'image' AND content LIKE 'data:%'")
   while (stmt.step()) {
     const row = stmt.getAsObject()
-    ids.push(row.id as number)
-    contents.push(row.content as string)
-  }
-  stmt.free()
-
-  for (let i = 0; i < ids.length; i++) {
-    const rel = saveImageToDisk(contents[i], hashBuffer(Buffer.from(contents[i])))
-    if (rel) {
-      db.run('UPDATE items SET content = :rel WHERE id = :id', { ':rel': rel, ':id': ids[i] })
+    const image = decodeHistoryImage(String(row.content))
+    if (!image) continue
+    try {
+      const reference = writeHistoryImage(layout, image.bytes, image.extension, String(row.created_at), String(row.id))
+      db.run('UPDATE items SET content = :reference WHERE id = :id', { ':reference': reference, ':id': row.id })
+    } catch (error) {
+      log.warn('无法迁移内嵌历史图片:', error)
     }
   }
 }
@@ -661,18 +652,18 @@ async function checkClipboard(generation: number, seed: boolean): Promise<void> 
       return
     }
 
-    // 图片落盘：DB 只存相对路径（images/xxx.png），避免 SQLite 存 base64 无限膨胀
-    const name = `img_${Date.now()}_${randomUUID()}.${imageType === 'image/jpeg' ? 'jpg' : 'png'}`
-    const content = `images/${name}`
-    const imagesDir = getImagesDir()
+    const createdAt = nowLocal()
+    const layout = getStorageLayoutOrThrow()
+    const content = imageReference(createdAt, imageType === 'image/jpeg' ? '.jpg' : '.png')
+    const file = imageFile(layout, content)!
     const releaseImage = retainHistoryImage({ type: 'image', content })
     try {
-      await fs.promises.mkdir(imagesDir, { recursive: true })
-      await fs.promises.writeFile(path.join(imagesDir, name), buf, { flush: true })
+      await fs.promises.mkdir(path.dirname(file), { recursive: true })
+      await fs.promises.writeFile(file, buf, { flag: 'wx', flush: true })
       lastImageHash = hash
       const { width, height } = nativeImage.createFromBuffer(buf).getSize()
       recordClipboardCapture({ type: 'image', content, preview: `图片 ${width}×${height}`,
-        charCount: 0, storageSize: buf.length, createdAt: nowLocal(), sourceApp })
+        charCount: 0, storageSize: buf.length, createdAt, sourceApp })
     } catch (error) {
       log.warn('无法保存剪贴板图片:', error)
     } finally {
@@ -1787,7 +1778,7 @@ ipcMain.handle('db:update-item', (_event, { id, content, preview, charCount, sto
   return true
 })
 
-ipcMain.handle('db:update-item-meta', (_event, params: { id: number; isPinned?: boolean; alias?: string; tags?: string; isSensitive?: boolean; ocrText?: string }) => {
+ipcMain.handle('db:update-item-meta', async (_event, params: { id: number; isPinned?: boolean; alias?: string; tags?: string; isSensitive?: boolean; ocrText?: string }) => {
   if (!db) return false
   const sets: string[] = []
   const binds: Record<string, any> = { ':id': params.id }
@@ -1821,6 +1812,10 @@ ipcMain.handle('db:update-item-meta', (_event, params: { id: number; isPinned?: 
 
   if (sets.length === 0) return false
   db.run(`UPDATE items SET ${sets.join(', ')} WHERE id = :id`, binds)
+  if (params.isSensitive) {
+    await runDatabaseTask({ kind: 'text-archive', layout: getStorageLayoutOrThrow(), itemId: params.id })
+      .catch((error) => log.warn('无法立即更新敏感条目对应的 TXT，将重试:', error))
+  }
   return true
 })
 
@@ -1883,19 +1878,31 @@ ipcMain.handle('db:get-item-count', () => {
   return count
 })
 
-ipcMain.handle('db:get-storage-usage', async () => {
-  if (!db) return { textBytes: 0, imageBytes: 0, totalBytes: 0 }
-  const file = dbPath
-  const rows = await runDatabaseTask({ kind: 'query', file, sql: 'SELECT type, SUM(storage_size) AS size FROM items GROUP BY type' })
-  let textBytes = 0
-  let imageBytes = 0
-  for (const row of rows) {
-    if (row.type === 'image') imageBytes += (row.size as number) || 0
-    else textBytes += (row.size as number) || 0
+async function folderBytes(dir: string): Promise<number> {
+  let size = 0
+  const entries = await fs.promises.opendir(dir).catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  if (!entries) return 0
+  for await (const entry of entries) {
+    const file = path.join(dir, entry.name)
+    if (entry.isDirectory()) size += await folderBytes(file)
+    else if (entry.isFile()) size += (await fs.promises.stat(file).catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    }))?.size ?? 0
   }
-  const dbFileBytes = ['', '-wal', '-shm'].reduce((size, suffix) =>
-    size + (fs.statSync(file + suffix, { throwIfNoEntry: false })?.size ?? 0), 0)
-  return { textBytes, imageBytes, totalBytes: dbFileBytes }
+  return size
+}
+
+ipcMain.handle('db:get-storage-usage', async (): Promise<StorageUsage> => {
+  const { root: _root, ...folders } = getStorageFolders()
+  const usage = await Promise.all(Object.entries(folders).map(async ([key, dir]) => {
+    try { return [key, await folderBytes(dir)] }
+    catch { return [key, null] }
+  }))
+  return Object.fromEntries(usage) as StorageUsage
 })
 
 // ── 空间释放：force-clear-data（'images' | 'all'）──
@@ -2440,13 +2447,14 @@ function ftLogoBase64(): string {
 }
 
 /** 收到的图片复制进应用 images 目录（与本地捕获同构，渲染层才能预览/写回） */
-function copyIntoImagesDir(src: string): string | null {
+function copyIntoImagesDir(src: string, createdAt: string): string | null {
   try {
-    const dir = getImagesDir()
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    const name = `ft_${Date.now()}_${Math.floor(Math.random() * 1e9)}${path.extname(src).toLowerCase() || '.png'}`
-    fs.copyFileSync(src, path.join(dir, name))
-    return `images/${name}`
+    const layout = getStorageLayoutOrThrow()
+    const reference = imageReference(createdAt, path.extname(src) || '.png')
+    const file = imageFile(layout, reference)!
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.copyFileSync(src, file, fs.constants.COPYFILE_EXCL)
+    return reference
   } catch (err) {
     console.error('[Q-Paste][FT] 图片入库失败:', err)
     return null
@@ -2620,11 +2628,12 @@ const ftServer = new FileTransferServer({
         }).catch((err) => console.error('[Q-Paste][FT] 自动打开文件夹异常:', err))
       }
     }
+    const createdAt = nowLocal()
     let dbType = 'files'
     let dbContent = JSON.stringify([finalPath])
     let preview = `[File] ${fileName}`
     if (msgType === 'image') {
-      const rel = copyIntoImagesDir(finalPath)
+      const rel = copyIntoImagesDir(finalPath, createdAt)
       if (rel) {
         dbType = 'image'
         dbContent = rel
@@ -2636,8 +2645,8 @@ const ftServer = new FileTransferServer({
     const inserted = await insertItemDb({
       type: dbType, content: dbContent, preview,
       charCount: 0,
-      storageSize: Buffer.byteLength(dbContent, 'utf8'),
-      createdAt: nowLocal(),
+      storageSize: dbType === 'image' ? fs.statSync(finalPath, { throwIfNoEntry: false })?.size ?? 0 : Buffer.byteLength(dbContent, 'utf8'),
+      createdAt,
     })
     if (inserted) notifyRendererItem(dbType, dbContent, preview, inserted.id)
     // 开关开启才复制；批量接收 400ms 聚合为一次多文件写入（无遗漏、无互相覆盖）
@@ -2733,9 +2742,9 @@ ipcMain.handle('ft:get-settings', () => ({
 }))
 ipcMain.handle('ft:save-temp-image', (_event, base64Data: string): string => {
   const b64 = base64Data.includes(',') ? base64Data.slice(base64Data.indexOf(',') + 1) : base64Data
-  const dir = ftSaveDir()
+  const dir = getStorageLayoutOrThrow().tempDir
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-  const file = path.join(dir, `paste_${Date.now()}.png`)
+  const file = path.join(dir, `paste_${Date.now()}_${randomUUID()}.png`)
   fs.writeFileSync(file, Buffer.from(b64, 'base64'))
   return file
 })
@@ -2765,7 +2774,7 @@ ipcMain.handle('clipboard:insert-oversize', async (_event, { content, truncate }
 // 文本/链接转存为 .txt 文件并写入剪贴板（资源管理器/聊天窗可直接粘贴文件）
 ipcMain.handle('clipboard:write-text-as-file', async (_event, { text, name }: { text: string; name?: string }) => {
   try {
-    const dir = ftSaveDir()
+    const dir = getStorageLayoutOrThrow().exportsDir
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
     const safe = ((name || 'snippet').replace(/[\\/:*?"<>|]/g, '_').trim() || 'snippet').slice(0, 60)
     const file = path.join(dir, `Q-Paste_${Date.now()}_${safe}.txt`)
@@ -2931,10 +2940,20 @@ ipcMain.handle('config:get-path', () => {
   return getStorageLayoutOrThrow().rootDir
 })
 
-ipcMain.handle('storage:get-folders', () => {
+function getStorageFolders(): StorageFolders {
   const layout = getStorageLayoutOrThrow()
-  return { root: layout.rootDir, transfers: layout.transfersDir, exports: layout.exportsDir, logs: layout.logsDir }
-})
+  return {
+    root: layout.rootDir,
+    messages: layout.messagesDir,
+    images: layout.imagesDir,
+    transfers: path.dirname(layout.transfersDir),
+    data: path.dirname(layout.configDir),
+    cache: layout.tempDir,
+    logsAndBackups: path.dirname(layout.logsDir),
+  }
+}
+
+ipcMain.handle('storage:get-folders', getStorageFolders)
 
 ipcMain.handle('dialog:select-directory', async () => {
   if (!mainWindow) return { canceled: true, path: null }
@@ -2945,9 +2964,7 @@ ipcMain.handle('dialog:select-directory', async () => {
   return { canceled: result.canceled, path: result.filePaths[0] ?? null }
 })
 
-ipcMain.handle('shell:open-folder', (_event, dirPath: string) => {
-  shell.openPath(dirPath)
-})
+ipcMain.handle('shell:open-folder', (_event, dirPath: string) => shell.openPath(dirPath))
 
 let storageMigrationInProgress = false
 ipcMain.handle('storage:change-path', (_event, newPath: string) => floralMigrationGate.migrate(async () => {
@@ -2970,11 +2987,13 @@ ipcMain.handle('storage:change-path', (_event, newPath: string) => floralMigrati
     await flushHistory()
     await stageStorageMigration(target, async (staged) => {
       if (db) await runDatabaseTask({ kind: 'snapshot', source: oldLayout.dbPath, target: staged.dbPath })
-      for (const key of ['imagesDir', 'textsDir', 'transfersDir', 'exportsDir', 'logsDir', 'syncDir', 'backupsDir', 'floralDir'] as const) {
+      for (const key of ['imagesDir', 'legacyImagesDir', 'messagesDir', 'textsDir', 'transfersDir', 'exportsDir', 'logsDir', 'syncDir', 'backupsDir', 'floralDir'] as const) {
         if (fs.existsSync(oldLayout[key])) await fs.promises.cp(oldLayout[key], staged[key], { recursive: true })
       }
       const pending = path.join(oldLayout.databaseDir, 'pending-inserts.json')
       if (fs.existsSync(pending)) await fs.promises.copyFile(pending, path.join(staged.databaseDir, 'pending-inserts.json'))
+      rebaseReceivedFiles(staged, oldLayout, target)
+      writeStorageGuide(staged)
       writeJsonFile(staged.configPath, { ...config, storagePath: target.rootDir })
     }, () => writeStorageRootPointer(path.join(app.getPath('userData'), 'q-paste-storage-root.json'), target.rootDir))
     if (db) { db.close(); db = null }
@@ -3036,7 +3055,14 @@ if (!gotTheLock) {
     } catch {}
 
     // 数据库加载是一切功能的前提：必须先于窗口/监听/任何写操作
-    await initDatabase()
+    try {
+      await initDatabase()
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      dialog.showErrorBox('无法打开 Q-Paste 存储', detail)
+      app.quit()
+      return
+    }
     try {
       log.transports.file.resolvePathFn = () => path.join(getStorageLayoutOrThrow().logsDir, 'main.log')
       log.transports.file.maxSize = 5 * 1024 * 1024
@@ -3080,9 +3106,13 @@ if (!gotTheLock) {
       if (u.host || !path.isAbsolute(decoded)) return new Response('Forbidden', { status: 403 })
       // 白名单：仅允许图片资源目录与文件传输保存目录，防任意本地文件读取
       const real = (file: string) => fs.promises.realpath(file).catch(() => null)
-      const [filePath, ...allowed] = await Promise.all([real(decoded), real(getImagesDir()), real(ftSaveDir())])
+      const layout = getStorageLayoutOrThrow()
+      const [filePath, imageRoot, receivedRoot, legacyImageRoot, cacheRoot] = await Promise.all(
+        [decoded, layout.imagesDir, layout.transfersDir, layout.legacyImagesDir, layout.tempDir].map(real),
+      )
       if (!filePath) return new Response('Not Found', { status: 404 })
-      const inside = allowed.some((root) => {
+      const isOutgoingPreview = cacheRoot === path.dirname(filePath) && /^paste_\d+_[a-f0-9-]{36}\.png$/i.test(path.basename(filePath))
+      const inside = isOutgoingPreview || [imageRoot, receivedRoot, legacyImageRoot].some((root) => {
         if (!root) return false
         const relative = path.relative(root, filePath)
         return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)

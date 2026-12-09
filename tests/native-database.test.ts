@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { NativeDatabase, openHistoryDatabase, writeDatabaseSnapshot } from '../src/main/native-database'
 import { ensureStorageLayout, getStorageLayout } from '../src/main/storage-layout'
 import { runDatabaseTask } from '../src/main/database-tasks'
+import { imageFile } from '../src/main/history-images'
 
 const temporaryRoots: string[] = []
 afterEach(() => {
@@ -36,7 +37,7 @@ describe('原生 SQLite 历史库', () => {
         storage_size INTEGER, created_at TEXT, is_pinned INTEGER, pinned_at TEXT, alias TEXT, tags TEXT,
         is_sensitive INTEGER, sort_order INTEGER, vault_sort_order INTEGER)`)
       const ref = 'texts/txt_123_00000000-0000-0000-0000-000000000000.txt'
-      fs.writeFileSync(path.join(layout.rootDir, ref), '完整正文'.repeat(20000), 'utf8')
+      fs.writeFileSync(path.join(layout.textsDir, path.basename(ref)), '完整正文'.repeat(20000), 'utf8')
       fs.writeFileSync(path.join(layout.imagesDir, 'test.jpg'), Buffer.from([1, 2, 3]))
       db.run("INSERT INTO items VALUES (1, 'text', :ref, '', 0, 0, '', 1, '', '别名', '[\"标签\"]', 0, 10, 5)", { ':ref': ref })
       db.run("INSERT INTO items VALUES (2, 'image', 'images/test.jpg', '', 0, 0, '', 0, '', '', '[]', 0, 0, 0)")
@@ -72,7 +73,7 @@ describe('原生 SQLite 历史库', () => {
       expect(db.exec("SELECT content, alias, tags, vault_sort_order FROM items WHERE alias = '别名'")[0].values)
         .toEqual([[local.items[0].content, '别名', '["标签"]', 5]])
       const restoredImage = String(db.exec("SELECT content FROM items WHERE type = 'image'")[0].values[0][0])
-      expect(fs.readFileSync(path.join(layout.rootDir, restoredImage))).toEqual(Buffer.from([1, 2, 3]))
+      expect(fs.readFileSync(imageFile(layout, restoredImage)!)).toEqual(Buffer.from([1, 2, 3]))
       const remote = { receipt: 'remote-v1', type: 'text', content: '从其他设备同步', preview: '', charCount: 8,
         storageSize: 24, createdAt: '2026-11-22 10:00:00' }
       const syncTask = { kind: 'sync-import' as const, layout, items: [remote] }
@@ -81,7 +82,7 @@ describe('原生 SQLite 历史库', () => {
       expect(runDatabaseTask(syncTask)).toHaveLength(1)
       expect(runDatabaseTask(syncTask)).toEqual([])
       db.run('UPDATE items SET content = :ref WHERE id = 1', { ':ref': ref })
-      fs.unlinkSync(path.join(layout.rootDir, ref))
+      fs.unlinkSync(path.join(layout.textsDir, path.basename(ref)))
       expect(() => runDatabaseTask({ ...task, target })).toThrow(/1/)
       expect(() => runDatabaseTask({ kind: 'backup-db', layout, target: snapshot })).toThrow()
       expect(fs.readFileSync(path.join(`${snapshot}.texts`, path.basename(ref)), 'utf8')).toBe(local.items[0].content)

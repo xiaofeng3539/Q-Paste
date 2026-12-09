@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, webFrame } from 'electron'
 import type { CloudBackupResult, CloudSyncConfig, CloudSyncStatus, WebDavToggleResult } from '../src/main/sync/types'
+import type { StorageFolders, StorageUsage } from '../src/types'
 
 // 隐藏一段时间后释放 Blink 图片/资源缓存；不触发 GC，也不改变窗口状态。
 window.addEventListener('DOMContentLoaded', () => {
@@ -90,7 +91,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getItemCount: () =>
     ipcRenderer.invoke('db:get-item-count'),
   getStorageUsage: () =>
-    ipcRenderer.invoke('db:get-storage-usage') as Promise<{ textBytes: number; imageBytes: number; totalBytes: number }>,
+    ipcRenderer.invoke('db:get-storage-usage') as Promise<StorageUsage>,
 
   // Clipboard
   writeText: (text: string) =>
@@ -192,7 +193,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getConfigPath: () =>
     ipcRenderer.invoke('config:get-path') as Promise<string>,
   getStorageFolders: () =>
-    ipcRenderer.invoke('storage:get-folders') as Promise<{ root: string; transfers: string; exports: string; logs: string }>,
+    ipcRenderer.invoke('storage:get-folders') as Promise<StorageFolders>,
 
   // Retention rules
   getRetention: () =>

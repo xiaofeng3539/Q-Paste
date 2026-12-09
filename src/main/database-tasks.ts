@@ -6,6 +6,11 @@ import { type StorageLayout } from './storage-layout'
 import { searchIncludes } from '../lib/search'
 import { insertHistoryItem, type HistoryItemInput, type HistoryInsertResult } from './history-write'
 
+import { decodeHistoryImage, existingImageFile, imageFile, imageReference, writeHistoryImage } from './history-images'
+import { isStoredTextReference, refreshTextArchive } from './text-archive'
+
+export { isStoredTextReference } from './text-archive'
+
 type SyncImportItem = HistoryItemInput & { receipt: string }
 type SyncImportResult = HistoryItemInput & { id: number }
 type SyncExportRow = { type: string; content: string; preview: string; createdAt: string }
@@ -19,6 +24,7 @@ export type DatabaseTask =
   | { kind: 'import-json'; layout: StorageLayout } & ({ file: string } | { payload: string })
   | { kind: 'sync-import'; layout: StorageLayout; items: SyncImportItem[]; maxRecords?: number }
   | { kind: 'sync-export'; layout: StorageLayout }
+  | { kind: 'text-archive'; layout: StorageLayout; itemId?: number }
   | { kind: 'insert'; layout: StorageLayout; item: HistoryItemInput; options: { dedupe: boolean; maxRecords?: number } }
   | { kind: 'content'; layout: StorageLayout; id: number }
   | { kind: 'search'; layout: StorageLayout; ids: number[]; query: string }
@@ -27,7 +33,7 @@ export type DatabaseTask =
 export type DatabaseTaskResult<T extends DatabaseTask> =
   T extends { kind: 'open' } ? ReturnType<typeof openHistoryDatabase>
     : T extends { kind: 'snapshot' | 'flush' } ? void
-      : T extends { kind: 'backup-db' } ? boolean
+      : T extends { kind: 'backup-db' | 'text-archive' } ? boolean
       : T extends { kind: 'insert' } ? HistoryInsertResult
         : T extends { kind: 'backup-json' } ? { hash: string; payload: string | null; count?: number }
         : T extends { kind: 'import-json' } ? { count: number; duplicates: number; skipped: number }
@@ -37,18 +43,14 @@ export type DatabaseTaskResult<T extends DatabaseTask> =
         : T extends { kind: 'search' } ? number[]
           : ReturnType<ReturnType<NativeDatabase['prepare']>['getAsObject']>[]
 
-export function isStoredTextReference(content: string): boolean {
-  return /^texts\/txt_\d+_[\da-f-]+\.txt$/i.test(content)
-}
-
 function readStoredContent(type: string, content: string, layout: StorageLayout): string {
   if (type === 'image' && content && !content.startsWith('data:')) {
-    const file = path.resolve(layout.imagesDir, content.replace(/^images[\\/]/, ''))
-    if (!file.startsWith(path.resolve(layout.imagesDir) + path.sep)) return ''
+    const file = existingImageFile(layout, content)
+    if (!file) return ''
     try {
       const bytes = fs.readFileSync(file)
       const extension = path.extname(file).slice(1).toLowerCase()
-      const format = extension === 'jpg' || extension === 'jpeg' ? 'jpeg' : 'png'
+      const format = extension === 'jpg' ? 'jpeg' : extension === 'svg' ? 'svg+xml' : extension || 'png'
       return `data:image/${format};base64,${bytes.toString('base64')}`
     } catch { return '' }
   }
@@ -126,11 +128,13 @@ function backupDatabase(layout: StorageLayout, target: string): boolean {
         const kind = row.type === 'image' && content && !content.startsWith('data:')
           ? 'images' : isStoredTextReference(content) ? 'texts' : undefined
         if (!kind) continue
-        const name = content.replace(new RegExp(`^${kind}[/\\\\]`), '')
-        if (name !== path.basename(name) || name === '.' || name === '..' || !name) throw new Error(`备份记录 ${row.id} 的文件路径无效`)
-        const directory = path.join(stage, kind)
-        fs.mkdirSync(directory, { recursive: true })
-        fs.copyFileSync(path.join(kind === 'images' ? layout.imagesDir : layout.textsDir, name), path.join(directory, name))
+        const image = kind === 'images' ? imageFile(layout, content) : null
+        const source = kind === 'images' ? existingImageFile(layout, content) : path.join(layout.textsDir, path.basename(content))
+        if (!source || (kind === 'images' && !image)) throw new Error('备份记录的文件路径无效或缺失：' + row.id)
+        const name = image ? path.relative(layout.imagesDir, image) : path.basename(content)
+        const destination = path.join(stage, kind, name)
+        fs.mkdirSync(path.dirname(destination), { recursive: true })
+        fs.copyFileSync(source, destination)
         if (kind === 'images') imagesCopied = true
       }
     } finally { db.close() }
@@ -168,7 +172,7 @@ function importSyncItems(db: NativeDatabase, task: Extract<DatabaseTask, { kind:
     for (const { receipt, ...item } of task.items) {
       getReceipt.bind({ ':id': receipt })
       if (getReceipt.step()) continue
-      if (item.type === 'image') item.content = storePortableImage(task.layout, item.content)
+      if (item.type === 'image') item.content = storePortableImage(task.layout, item.content, item.createdAt)
       const result = insertHistoryItem(db, task.layout, item, { dedupe: true, maxRecords: task.maxRecords })
       if (!result.id) throw new Error('远端记录未成功写入本地数据库')
       db.run('INSERT INTO sync_receipts (id) VALUES (:id)', { ':id': receipt })
@@ -193,25 +197,15 @@ function exportSyncItems(db: NativeDatabase, layout: StorageLayout): SyncExportR
   return result
 }
 
-function storePortableImage(layout: StorageLayout, data: string): string {
-  const image = /^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(data)
+function storePortableImage(layout: StorageLayout, data: string, createdAt: string): string {
+  const image = decodeHistoryImage(data)
   if (!image) throw new Error('无法读取备份或同步中的图片')
-  const extension = image[1].toLowerCase() === 'png' ? 'png' : 'jpg'
-  const bytes = Buffer.from(image[2], 'base64')
-  const hash = createHash('sha256').update(bytes).digest('hex')
-  const name = `img_content_${hash}.${extension}`
-  const target = path.join(layout.imagesDir, name)
-  fs.mkdirSync(layout.imagesDir, { recursive: true })
-  if (!fs.existsSync(target)) {
-    const temp = `${target}.${randomUUID()}.tmp`
-    try {
-      fs.writeFileSync(temp, bytes, { flush: true })
-      fs.renameSync(temp, target)
-    } finally {
-      try { fs.rmSync(temp, { force: true }) } catch { /* Best-effort staging cleanup. */ }
-    }
+  const hash = createHash('sha256').update(image.bytes).digest('hex')
+  const reference = imageReference(createdAt, image.extension, hash)
+  if (!existingImageFile(layout, reference)) {
+    writeHistoryImage(layout, image.bytes, image.extension, createdAt, hash)
   }
-  return `images/${name}`
+  return reference
 }
 
 function importBackupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind: 'import-json' }>) {
@@ -247,12 +241,12 @@ function importBackupJson(db: NativeDatabase, task: Extract<DatabaseTask, { kind
           (type === 'image' && !row.content.startsWith('data:'))) { result.skipped++; continue }
       const key = keyFor(type, row.content)
       if (known.has(key)) { result.duplicates++; continue }
-      const content = type === 'image' ? storePortableImage(task.layout, row.content) : row.content
+      const createdAt = typeof row.created_at === 'string' ? row.created_at : new Date().toISOString().slice(0, 19).replace('T', ' ')
+      const content = type === 'image' ? storePortableImage(task.layout, row.content, createdAt) : row.content
       let tags = row.tags
       if (typeof tags === 'string') {
         try { tags = JSON.parse(tags) } catch { tags = [] }
       }
-      const createdAt = typeof row.created_at === 'string' ? row.created_at : new Date().toISOString().slice(0, 19).replace('T', ' ')
       const extraColNames = `${hasOcr ? ', ocr_text' : ''}${hasSource ? ', source_app' : ''}`
       const extraColVals = `${hasOcr ? ', :ocrText' : ''}${hasSource ? ', :sourceApp' : ''}`
       const bindings: Record<string, string | number | null> = {
@@ -286,11 +280,12 @@ export function runDatabaseTask(task: DatabaseTask): unknown {
   if (task.kind === 'backup-db') return backupDatabase(task.layout, task.target)
 
   const db = new NativeDatabase(task.kind === 'query' ? task.file : task.layout.dbPath,
-    task.kind !== 'insert' && task.kind !== 'sync-import' && task.kind !== 'import-json')
+    task.kind !== 'insert' && task.kind !== 'sync-import' && task.kind !== 'import-json' && task.kind !== 'text-archive')
   try {
     if (task.kind === 'insert') return db.transaction(() => insertHistoryItem(db, task.layout, task.item, task.options))
     if (task.kind === 'sync-import') return importSyncItems(db, task)
     if (task.kind === 'sync-export') return exportSyncItems(db, task.layout)
+    if (task.kind === 'text-archive') return refreshTextArchive(db, task.layout, task.itemId)
     if (task.kind === 'import-json') return importBackupJson(db, task)
     if (task.kind === 'backup-json') return backupJson(db, task)
     if (task.kind === 'query') {

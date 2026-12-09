@@ -105,6 +105,14 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('')
   const [toast, setToast] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
+  const focusHistorySearch = useRef(false)
+  useEffect(() => {
+    if (showSettings || !focusHistorySearch.current) return
+    focusHistorySearch.current = false
+    const input = document.querySelector<HTMLInputElement>('#history-search')
+    input?.focus()
+    input?.select()
+  }, [showSettings])
   const [fileTransferRequest, setFileTransferRequest] = useState(0)
   const [theme, setTheme] = useState<Theme>(loadTheme)
   const [language, setLanguage] = useState<Lang>(loadLang)
@@ -1205,6 +1213,12 @@ export default function App() {
         <TitleBar />
         <Settings fileTransferRequest={fileTransferRequest} theme={theme} onThemeChange={setTheme} language={language} onLanguageChange={setLanguage} accentColor={accentColor} onAccentChange={(c) => setAccentColor(c as AccentColor)} listDensity={listDensity} onDensityChange={setListDensity} useMonospace={useMonospace} onMonospaceChange={setUseMonospace} directPaste={directPaste} onDirectPasteChange={setDirectPaste} autoHideOnCopy={autoHideOnCopy} onAutoHideChange={setAutoHideOnCopy} shortcuts={shortcuts} onShortcutChange={handleShortcutChange} onBack={() => {
           if (isElectron) void window.electronAPI.ftSetChatViewActive(false).catch(console.error)
+          setShowSettings(false)
+          setFileTransferRequest(0)
+        }} onSearchHistory={() => {
+          if (isElectron) void window.electronAPI.ftSetChatViewActive(false).catch(console.error)
+          focusHistorySearch.current = true
+          setActiveTab('history')
           setShowSettings(false)
           setFileTransferRequest(0)
         }} onToast={showToast} onDataImported={async () => {

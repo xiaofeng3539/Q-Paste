@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isPathInside } from './storage-layout'
 
-const TEMP_FILE = /^(?:upload-.+|\.tmp_.+)$/
+const TEMP_FILE = /^(?:upload-.+|\.tmp_.+|paste_\d+_[a-f0-9-]{36}\.png)$/i
 
 export function cleanupStaleTempFiles(tempDir: string, now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000): number {
   if (!fs.existsSync(tempDir)) return 0

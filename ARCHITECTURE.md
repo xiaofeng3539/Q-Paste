@@ -17,7 +17,7 @@
 | 流向 | 实现与约束 |
 | --- | --- |
 | 系统剪贴板 → 历史 → 界面 | [electron/system-clipboard.ts](electron/system-clipboard.ts) 读取系统剪贴板，Windows 支持原生变化通知，其他路径保留轮询降级。主进程通过 [clipboard-capture.ts](src/main/clipboard-capture.ts) 与 [history-write.ts](src/main/history-write.ts) 处理类型、去重和写入。历史优先加载摘要，详情按 ID 取正文。 |
-| 历史 → 数据目录 | [native-database.ts](src/main/native-database.ts) 用 `node:sqlite` 打开 SQLite，写模式使用 WAL。数据库存元数据及正文，图片与大文本可落盘并保留引用。[storage-layout.ts](src/main/storage-layout.ts) 定义 `database/`、`config/`、`images/`、`texts/`、`transfers/`、`floral/` 等目录，[storage-migration.ts](src/main/storage-migration.ts) 处理旧数据和数据根指针。 |
+| 历史 → 数据目录 | [native-database.ts](src/main/native-database.ts) 用 `node:sqlite` 打开 SQLite，写模式使用 WAL。数据库保存元数据、正文及文件引用。[storage-layout.ts](src/main/storage-layout.ts) 定义中文目录，[history-images.ts](src/main/history-images.ts) 按年月保存图片，并解析逻辑引用 `images/…`。[text-archive.ts](src/main/text-archive.ts) 记录受变更影响的日期，数据库线程按天重建可读 TXT。长文本引用沿用 `texts/…`。 |
 | 手机网页 ↔ 电脑 | [electron/file-transfer/server.ts](electron/file-transfer/server.ts) 提供 HTTP、上传下载、轮询与 WebSocket，加载 [mobile-page.html](electron/file-transfer/mobile-page.html)。手机快捷入口请求主进程唤起窗口，主进程通过 IPC 切换到传输页，确认聊天列表挂载后显示窗口。[popup-topmost.ts](electron/file-transfer/popup-topmost.ts) 负责就绪、恢复和置顶。接收内容按设置保存、录入历史或复制。 |
 | 本地历史 ↔ WebDAV | [SyncEngine.ts](src/main/sync/SyncEngine.ts) 编排同步、游标和删除墓碑，[WebDavService.ts](src/main/sync/WebDavService.ts) 发网络请求，[types.ts](src/main/sync/types.ts) 定义协议与配置。云端全量备份是数据库后台任务，和增量同步分开。 |
 | 历史 → 花笺 | 主进程切换主窗口页面，通过 `floral:invoke` 接入 [electron/floral/](electron/floral/)，其中笔记持久化由 `notes-store.ts` 管理，剪贴板导入通过宿主桥接。Tauri 源码保留在上游目录，当前 Q-Paste 安装包使用 Electron。 |
@@ -26,6 +26,8 @@
 Windows 接收手机图片时，[ordered-images.ts](electron/file-transfer/ordered-images.ts) 在首块建立上传会话时预留文件名，并通过主进程把序号写进现有配置。手机网页复用串行上传队列。图片先写临时文件，完成后发布到传输目录。
 
 桌面聊天是否打开由主进程记录。进入或重新唤起时清理聊天列表，渲染层刷新时恢复当前聊天。上传会话与下载令牌独立于消息列表，继续服务正在传输的文件。
+
+升级时，[storage-migration.ts](src/main/storage-migration.ts) 保留旧源，复制旧版目录并用 SQLite 快照读取 WAL 中的数据。在暂存目录更新历史图片引用和已复制的接收文件路径，成功后切换根目录指针。旧版图片引用仍可从软件数据中的副本读取。手动换目录复用暂存流程及接收文件路径更新。局域网序号仍由配置持久化，传输协议沿用现有实现。
 
 ## 改动前重点核对
 

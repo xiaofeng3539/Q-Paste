@@ -604,6 +604,7 @@ export default function Sidebar({
         <div className="relative">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 dark:text-zinc-400" />
           <input
+            id="history-search"
             type="text"
             placeholder={tr('sidebar.search')}
             value={searchQuery}

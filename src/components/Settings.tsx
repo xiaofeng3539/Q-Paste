@@ -1,12 +1,12 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { ArrowLeft, Monitor, Keyboard, Info, Palette, Database, Minus, Plus, X, RotateCcw, FileClock, HelpCircle, Cloud, User, Github, Star, AlertCircle, ClipboardList } from 'lucide-react'
-import { cn } from '../lib/utils'
+import { cn, formatStorageSize } from '../lib/utils'
 import { Lang, tr, setLang } from '../i18n'
 import SectionHeader from './SectionHeader'
 import { ShortcutAction, SHORTCUT_ACTIONS, DEFAULT_SHORTCUTS } from '../lib/shortcuts'
 import { useDialog } from './DialogProvider'
 import type { CloudSyncConfig, CloudSyncStatus } from '../main/sync/types'
-import type { FtDeviceInfo, FtStatus, FtSettings } from '../types'
+import type { FtDeviceInfo, FtStatus, FtSettings, StorageCategory, StorageFolders, StorageUsage } from '../types'
 import FileTransferChat from './FileTransferChat'
 import { QRCodeCanvas } from 'qrcode.react'
 import { BACK_PRIORITY, useBackHandler } from '../lib/back-navigation'
@@ -32,6 +32,7 @@ interface SettingsProps {
   shortcuts: Record<ShortcutAction, string>
   onShortcutChange: (action: ShortcutAction, combo: string) => void
   onBack: () => void
+  onSearchHistory: () => void
   onDataImported: () => Promise<void>
   onClearData: (type: 'images' | 'all') => Promise<void>
   /** 轻提示（复用主界面 Toast），云同步开关失败归因等使用 */
@@ -76,7 +77,7 @@ function FtSwitch({ checked, onChange }: { checked: boolean; onChange: (v: boole
   )
 }
 
-export default function Settings({ fileTransferRequest, theme, onThemeChange, language, onLanguageChange, accentColor, onAccentChange, listDensity, onDensityChange, useMonospace, onMonospaceChange, directPaste, onDirectPasteChange, autoHideOnCopy, onAutoHideChange, shortcuts, onShortcutChange, onBack, onDataImported, onClearData, onToast }: SettingsProps) {
+export default function Settings({ fileTransferRequest, theme, onThemeChange, language, onLanguageChange, accentColor, onAccentChange, listDensity, onDensityChange, useMonospace, onMonospaceChange, directPaste, onDirectPasteChange, autoHideOnCopy, onAutoHideChange, shortcuts, onShortcutChange, onBack, onSearchHistory, onDataImported, onClearData, onToast }: SettingsProps) {
   const [activeMenu, setActiveMenu] = useState<MenuKey>(fileTransferRequest ? 'fileTransfer' : 'general')
   const menuItems = useMenuItems()
   const { alert, confirm } = useDialog()
@@ -111,26 +112,20 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
     }
   }
 
-  const [storagePath, setStoragePath] = useState('')
-  const [storageFolders, setStorageFolders] = useState<{ root: string; transfers: string; exports: string; logs: string } | null>(null)
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.electronAPI) {
-      window.electronAPI.getConfigPath().then((p) => {
-        if (p) setStoragePath(p)
-      })
-      window.electronAPI.getStorageFolders().then(setStorageFolders).catch(() => {})
-    } else {
-      setStoragePath('C:\\Users\\Admin\\AppData\\Roaming\\Q-Paste\\Data')
-    }
-  }, [])
-  const [storageUsage, setStorageUsage] = useState<{ textBytes: number; imageBytes: number; totalBytes: number } | null>(null)
+  const [storageFolders, setStorageFolders] = useState<StorageFolders | null>(null)
+  const [storageUsage, setStorageUsage] = useState<StorageUsage | null>(null)
+  const storagePath = storageFolders?.root ?? ''
 
-  // Fetch real storage stats when entering storage section
   useEffect(() => {
-    if (activeMenu !== 'storage') return
-    if (typeof window !== 'undefined' && window.electronAPI) {
-      window.electronAPI.getStorageUsage().then(setStorageUsage)
-    }
+    if (activeMenu !== 'storage' || !window.electronAPI) return
+    let active = true
+    window.electronAPI.getStorageFolders().then((folders) => {
+      if (active) setStorageFolders(folders)
+    }).catch(console.error)
+    window.electronAPI.getStorageUsage().then((usage) => {
+      if (active) setStorageUsage(usage)
+    }).catch(console.error)
+    return () => { active = false }
   }, [activeMenu])
 
   const [retentionDays, setRetentionDays] = useState('forever')
@@ -527,7 +522,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
 
   async function handleChangeDir() {
     if (typeof window === 'undefined' || !window.electronAPI) {
-      setStoragePath(tr('storage.selectDirElectronOnly'))
+      onToast?.(tr('storage.selectDirElectronOnly'))
       return
     }
     const result = await window.electronAPI.selectDirectory()
@@ -545,9 +540,38 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
     }
   }
 
-  async function handleOpenFolder() {
-    if (typeof window === 'undefined' || !window.electronAPI) return
-    await window.electronAPI.openFolder(storagePath)
+  async function handleOpenFolder(folder: string) {
+    if (!folder || !window.electronAPI) return
+    try {
+      const error = await window.electronAPI.openFolder(folder)
+      if (error) onToast?.(tr('storage.openFailed', { error }))
+    } catch (error) {
+      onToast?.(tr('storage.openFailed', { error: String(error) }))
+    }
+  }
+
+  function renderStorageFolders(categories: StorageCategory[]) {
+    return categories.map((key) => {
+      const folder = storageFolders?.[key]
+      const bytes = storageUsage?.[key]
+      const size = bytes == null ? '—' : bytes < 1024 ** 3 ? formatStorageSize(bytes) : (bytes / 1024 ** 3).toFixed(2) + ' GB'
+      const label = tr('storage.folder.' + key)
+      return (
+        <div key={key} className="flex items-center gap-3 py-3 border-b last:border-b-0 border-zinc-200 dark:border-zinc-800">
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+              {label} <span className="ml-2 text-xs font-normal text-zinc-500">{size}</span>
+            </p>
+            <p className="mt-1 break-all select-text text-xs text-zinc-500 dark:text-zinc-400">{folder ?? '—'}</p>
+          </div>
+          <button type="button" disabled={!folder} onClick={() => folder && void handleOpenFolder(folder)}
+            aria-label={tr('storage.openNamedFolder', { folder: label })}
+            className="shrink-0 h-7 px-3 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50">
+            {tr('storage.openFolder')}
+          </button>
+        </div>
+      )
+    })
   }
 
   // ── Shortcut recording listener ──
@@ -1360,62 +1384,22 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
 
           {activeMenu === 'storage' && (
             <div className="space-y-8">
-              <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
-                <SectionHeader className="px-5 pt-5 pb-1 mb-0">{tr('storage.dbTool')}</SectionHeader>
-                <div className="flex items-center justify-between py-4 px-5">
-                  <div className="flex flex-col">
-                    <span className="text-[14px] font-medium text-zinc-800 dark:text-zinc-200">{tr('storage.dbCheck')}</span>
-                    <span className="text-[12px] text-zinc-400 dark:text-zinc-500 mt-0.5">{tr('about.logsDesc')}</span>
-                  </div>
-                  <button
-                    className="flex-shrink-0 h-7 px-3 rounded-md text-xs bg-zinc-800 dark:bg-zinc-700 hover:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-200 transition-colors font-medium"
-                    onClick={async () => {
-                      const r = await window.electronAPI.checkDatabase()
-                      onToast?.(tr(r.ok ? 'storage.dbCheckOk' : 'storage.dbCheckBad', { count: r.count, integrity: r.integrity, size: r.size }))
-                    }}
-                  >
-                    {tr('storage.dbCheck')}
+              <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl p-5 border border-zinc-200 dark:border-zinc-800">
+                <div className="flex items-center justify-between gap-2">
+                  <SectionHeader>{tr('storage.findSaved')}</SectionHeader>
+                  <button type="button" className="text-xs text-[var(--accent)] hover:underline" onClick={onSearchHistory}>
+                    {tr('storage.findHistory')}
                   </button>
                 </div>
+                {renderStorageFolders(['messages', 'images', 'transfers'])}
+                <p className="mt-2 text-xs text-zinc-500">{tr('storage.folderGuide')}</p>
               </div>
-              {/* ── Database status card ── */}
-              {(() => {
-                const textBytes = storageUsage?.textBytes ?? 0
-                const imageBytes = storageUsage?.imageBytes ?? 0
-                const totalBytes = storageUsage?.totalBytes ?? 0
-                const fmt = (b: number) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`
-                const usedBytes = textBytes + imageBytes
-                const textPct = usedBytes > 0 ? (textBytes / usedBytes) * 100 : 0
-                const imagePct = usedBytes > 0 ? (imageBytes / usedBytes) * 100 : 0
 
-                return (
               <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl p-5 border border-zinc-200 dark:border-zinc-800">
-                <div className="flex items-start justify-between gap-6">
-                  <div>
-                    <p className="text-[13px] text-zinc-500 dark:text-zinc-500 mb-1">{tr('storage.dbUsage')}</p>
-                    <p className="text-2xl font-semibold text-zinc-800 dark:text-zinc-200">{fmt(usedBytes)}</p>
-                    <p className="text-[12px] text-zinc-400 dark:text-zinc-600 mt-1">{tr('storage.textData')} {fmt(textBytes)} · {tr('storage.imageData')} {fmt(imageBytes)}</p>
-                  </div>
-                  <div className="flex-1 max-w-[280px] pt-2">
-                    <div className="flex h-5 rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800">
-                      {textPct > 0 && <div className="bg-blue-500/70 transition-all" style={{ width: `${textPct}%` }} title={`${tr('storage.textData')} ${fmt(textBytes)}`} />}
-                      {imagePct > 0 && <div className="bg-green-500/70 transition-all" style={{ width: `${imagePct}%` }} title={`${tr('storage.imageData')} ${fmt(imageBytes)}`} />}
-                    </div>
-                    <div className="flex items-center gap-4 mt-2 text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-blue-500/70" />
-                        <span className="text-zinc-500 dark:text-zinc-500">{tr('storage.textData')} {fmt(textBytes)}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-green-500/70" />
-                        <span className="text-zinc-500 dark:text-zinc-500">{tr('storage.imageData')} {fmt(imageBytes)}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <SectionHeader>{tr('storage.otherFolders')}</SectionHeader>
+                {renderStorageFolders(['data', 'cache', 'logsAndBackups'])}
+                <p className="mt-2 text-xs text-zinc-500">{tr('storage.cacheHint')}</p>
               </div>
-                )
-              })()}
 
               {/* ── Storage path ── */}
               <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl p-5 border border-zinc-200 dark:border-zinc-800">
@@ -1435,7 +1419,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                     {tr('storage.changeDir')}
                   </button>
                   <button
-                    onClick={handleOpenFolder}
+                    onClick={() => void handleOpenFolder(storagePath)}
                     className="flex-shrink-0 h-8 px-3 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs text-zinc-600 dark:text-zinc-400 transition-colors flex items-center gap-1"
                   >
                     <span>{tr('storage.openFolder')}</span>
@@ -1447,24 +1431,27 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                   </button>
                 </div>
                 <p className="text-[11px] text-amber-600/80 dark:text-amber-500/70 mt-2">
-                  {tr('storage.pathWarning')} 更换时会复制所有数据，旧目录不会自动删除。
+                  {tr('storage.pathWarning')}
                 </p>
-                <div className="flex flex-wrap gap-2 mt-3">
-                  {[
-                    ['打开传输文件夹', storageFolders?.transfers],
-                    ['打开导出文件夹', storageFolders?.exports],
-                    ['打开日志文件夹', storageFolders?.logs],
-                  ].map(([label, folder]) => (
-                    <button
-                      key={label}
-                      type="button"
-                      disabled={!folder}
-                      onClick={() => folder && void window.electronAPI.openFolder(folder)}
-                      className="h-7 px-3 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-600 dark:text-zinc-400 disabled:opacity-50"
-                    >
-                      {label}
-                    </button>
-                  ))}
+
+              </div>
+
+              <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                <SectionHeader className="px-5 pt-5 pb-1 mb-0">{tr('storage.dbTool')}</SectionHeader>
+                <div className="flex items-center justify-between py-4 px-5">
+                  <div className="flex flex-col">
+                    <span className="text-[14px] font-medium text-zinc-800 dark:text-zinc-200">{tr('storage.dbCheck')}</span>
+                    <span className="text-[12px] text-zinc-400 dark:text-zinc-500 mt-0.5">{tr('about.logsDesc')}</span>
+                  </div>
+                  <button
+                    className="flex-shrink-0 h-7 px-3 rounded-md text-xs bg-zinc-800 dark:bg-zinc-700 hover:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-200 transition-colors font-medium"
+                    onClick={async () => {
+                      const r = await window.electronAPI.checkDatabase()
+                      onToast?.(tr(r.ok ? 'storage.dbCheckOk' : 'storage.dbCheckBad', { count: r.count, integrity: r.integrity, size: r.size }))
+                    }}
+                  >
+                    {tr('storage.dbCheck')}
+                  </button>
                 </div>
               </div>
 
@@ -1603,7 +1590,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                           const res = await window.electronAPI.forceClearData('images')
                           if (res.success) {
                             alert(tr('storage.clearImagesDone'))
-                            window.electronAPI.getStorageUsage().then(setStorageUsage)
+                            window.electronAPI.getStorageUsage().then(setStorageUsage).catch(console.error)
                             onClearData('images')
                           } else {
                             alert(tr('storage.clearFailed', { error: res.error || 'unknown' }))
@@ -1631,7 +1618,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                           const res = await window.electronAPI.forceClearData('all')
                           if (res.success) {
                             alert(tr('storage.clearAllDone'))
-                            window.electronAPI.getStorageUsage().then(setStorageUsage)
+                            window.electronAPI.getStorageUsage().then(setStorageUsage).catch(console.error)
                             onClearData('all')
                           } else {
                             alert(tr('storage.clearFailed', { error: res.error || 'unknown' }))
