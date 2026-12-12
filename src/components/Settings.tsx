@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
-import { ArrowLeft, Monitor, Keyboard, Info, Palette, Database, Minus, Plus, X, RotateCcw, FileClock, HelpCircle, Cloud, User, Github, Star, AlertCircle, ClipboardList } from 'lucide-react'
+import { ArrowLeft, Monitor, Keyboard, Info, Palette, Database, Minus, Plus, X, RotateCcw, FileClock, HelpCircle, Cloud, User, Github, Star, AlertCircle, ClipboardList, FolderOpen, Copy } from 'lucide-react'
 import { cn, formatStorageSize } from '../lib/utils'
 import { Lang, tr, setLang } from '../i18n'
 import SectionHeader from './SectionHeader'
@@ -182,6 +182,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
   const [ftStatus, setFtStatus] = useState<FtStatus | null>(null)
   const [ftOnlineDevices, setFtOnlineDevices] = useState<FtDeviceInfo[]>([])
   const [ftSettings, setFtSettings] = useState<FtSettings>({ enabled: false, port: 18888, path: '', autoOpen: false, autoClose: false, autoCopy: true, bindIp: '' })
+  const [ftPathFeedback, setFtPathFeedback] = useState<'copied' | 'openFailed' | 'copyFailed' | null>(null)
   const [ftPortDraft, setFtPortDraft] = useState('18888')
   const [availableIps, setAvailableIps] = useState<string[]>([])
   const [localIp, setLocalIp] = useState('')
@@ -215,6 +216,7 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
 
   useEffect(() => {
     if (activeMenu !== 'fileTransfer' || !window.electronAPI?.ftGetSettings) return
+    setFtPathFeedback(null)
     let cancelled = false
     void window.electronAPI.ftGetAvailableIps().then((ips) => {
       if (cancelled) return
@@ -241,6 +243,21 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
     })
     return () => { cancelled = true }
   }, [activeMenu])
+
+  async function handleFtSavePath(action: 'open' | 'copy'): Promise<void> {
+    setFtPathFeedback(null)
+    try {
+      const api = window.electronAPI
+      const directory = action === 'open' ? await api.ftOpenSaveFolder() : await api.ftGetActivePath()
+      setFtSettings(current => ({ ...current, path: directory }))
+      if (action === 'copy') {
+        if (!await api.writeText(directory)) throw new Error('Clipboard write failed')
+        setFtPathFeedback('copied')
+      }
+    } catch {
+      setFtPathFeedback(action === 'open' ? 'openFailed' : 'copyFailed')
+    }
+  }
 
   async function handleFtToggle(v: boolean): Promise<void> {
     const res = await window.electronAPI.ftToggle(v, Number(ftPortDraft) || undefined)
@@ -1012,26 +1029,39 @@ export default function Settings({ fileTransferRequest, theme, onThemeChange, la
                         </div>
                       </div>
                     )}
-
-                    {/* 保存路径 */}
-                    <div className="py-4 px-5">
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-[14px] font-medium text-zinc-800 dark:text-zinc-200">{tr('ft.savePath')}</span>
-                      </div>
-                      <div
-                        className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 cursor-pointer truncate"
-                        title={ftSettings.path || tr('ft.notSet')}
-                        onClick={() => {
-                          void window.electronAPI.ftGetActivePath().then((p) => {
-                            if (p) void window.electronAPI.ftOpenPath(p)
-                          })
-                        }}
-                      >
-                        {ftSettings.path || tr('ft.notSet')}
-                      </div>
-                    </div>
                   </>
                 )}
+                <div className="py-4 px-5">
+                  <p className="mb-2 text-[14px] font-medium text-zinc-800 dark:text-zinc-200">{tr('ft.savePath')}</p>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid="ft-save-path"
+                      className="min-w-0 flex-1 truncate rounded text-left text-[11px] font-mono text-zinc-600 dark:text-zinc-400 enabled:hover:text-[var(--accent)] enabled:hover:underline"
+                      title={ftSettings.path ? `${tr('ft.openSaveFolder')}\n${ftSettings.path}` : undefined}
+                      disabled={!ftSettings.path}
+                      onClick={() => void handleFtSavePath('open')}
+                    >
+                      {ftSettings.path || tr('ft.notSet')}
+                    </button>
+                    <button type="button" aria-label={tr('ft.openSaveFolder')} title={tr('ft.openSaveFolder')}
+                      disabled={!ftSettings.path} onClick={() => void handleFtSavePath('open')}
+                      className="shrink-0 rounded p-1.5 text-zinc-600 dark:text-zinc-400 enabled:hover:bg-zinc-100 dark:enabled:hover:bg-zinc-800 disabled:opacity-50">
+                      <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button type="button" aria-label={tr('ft.copySavePath')} title={tr('ft.copySavePath')}
+                      disabled={!ftSettings.path} onClick={() => void handleFtSavePath('copy')}
+                      className="shrink-0 rounded p-1.5 text-zinc-600 dark:text-zinc-400 enabled:hover:bg-zinc-100 dark:enabled:hover:bg-zinc-800 disabled:opacity-50">
+                      <Copy className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                  {ftPathFeedback && (
+                    <p role={ftPathFeedback === 'copied' ? 'status' : 'alert'}
+                      className={cn('mt-1 break-words text-xs', ftPathFeedback === 'copied' ? 'text-zinc-500' : 'text-red-600 dark:text-red-400')}>
+                      {tr(`ft.savePathFeedback.${ftPathFeedback}`)}
+                    </p>
+                  )}
+                </div>
               </div>
 
               {/* 聊天传输视图（对齐 Tiez FileTransferChatView） */}

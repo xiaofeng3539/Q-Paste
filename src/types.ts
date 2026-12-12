@@ -169,6 +169,7 @@ export interface ElectronAPI {
   ftSendChatText: (content: string) => Promise<boolean>
   ftSendFile: (filePath: string) => Promise<{ success: boolean; error?: string }>
   ftGetActivePath: () => Promise<string>
+  ftOpenSaveFolder: () => Promise<string>
   ftChooseSavePath: () => Promise<{ canceled: boolean; path?: string }>
   ftSaveTempImage: (base64Data: string) => Promise<string>
   ftGetAppLogo: () => Promise<string>
@@ -180,7 +181,7 @@ export interface ElectronAPI {
   ftPathForFile: (file: File) => string
   onFtStatusChanged: (callback: (status: FtStatus) => void) => () => void
   onFtDevicesUpdated: (callback: (devices: FtDeviceInfo[]) => void) => () => void
-  onFtNewMessage: (callback: () => void) => () => void
+  onFtNewMessage: (callback: (reset: boolean) => void) => () => void
   getVersion: () => Promise<string>
   checkUpdate: () => Promise<{ success: boolean; error?: string }>
   installUpdate: () => Promise<{ success: boolean; error?: string }>

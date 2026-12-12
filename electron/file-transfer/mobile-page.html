@@ -455,6 +455,17 @@
             letter-spacing: -0.5px;
         }
         .header-status { color: var(--text-primary); }
+        #start-session {
+            margin-left: 8px;
+            padding: 5px 8px;
+            border: 0;
+            border-radius: 8px;
+            background: var(--muted-btn-bg);
+            color: var(--text-primary);
+            font-size: 12px;
+            cursor: pointer;
+        }
+        #start-session:disabled { opacity: 0.5; }
         .timestamp { color: var(--text-secondary); }
         .avatar {
             border-radius: 50% !important;
@@ -517,6 +528,7 @@
             <span id="device-count">Linked</span>
         </div>
         <span class="status-title">Q-Paste 终端</span>
+        <button type="button" id="start-session">开始新会话</button>
         <button class="clip-fetch-btn" id="fetch-clip" title="获取电脑剪贴板">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         </button>
@@ -617,6 +629,32 @@
         const textInput = document.getElementById('text-input');
         const sendBtn = document.getElementById('send-btn');
         const chatBox = document.getElementById('chat-box');
+        const startSessionButton = document.getElementById('start-session');
+        let sessionRequest;
+        let pendingSessionId;
+        startSessionButton.onclick = () => {
+            if (sessionRequest) return;
+            pendingSessionId ??= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                byte => byte.toString(16).padStart(2, '0')).join('');
+            startSessionButton.disabled = true;
+            sessionRequest = fetch('/api/start-session', {
+                method: 'POST',
+                mode: 'same-origin',
+                redirect: 'error',
+                headers: { 'X-QPaste-Session': pendingSessionId },
+                signal: AbortSignal.timeout(8000),
+            }).then(response => {
+                if (!response.ok) throw new Error('Session could not be started');
+                pendingSessionId = undefined;
+                return true;
+            }).catch(() => {
+                alert('无法开始新会话，请检查连接后重试。');
+                return false;
+            }).finally(() => {
+                sessionRequest = undefined;
+                startSessionButton.disabled = false;
+            });
+        };
         
         const now = new Date();
         document.getElementById('time-now').innerText = `${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')}`;
@@ -676,7 +714,10 @@
             };
         }
         // 上传队列结束
-        const uploadQueue = createUploadQueue(uploadFile, renderUpload);
+        const uploadQueue = createUploadQueue(async (task, progress) => {
+            if (sessionRequest && !await sessionRequest) throw new Error('新会话未开始，请重试');
+            return uploadFile(task, progress);
+        }, renderUpload);
 
         function enqueueSelectedFiles(input) {
             // 系统选择器确认后立即入队；重置输入，允许再次选择同一张图片。
@@ -1045,6 +1086,7 @@
         installChatHistoryMenu();
 
         sendBtn.onclick = async () => {
+            if (sessionRequest && !await sessionRequest) return;
             const text = textInput.value.trim();
             if (!text) return;
             

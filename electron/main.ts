@@ -1043,18 +1043,10 @@ function createWindow(): void {
   }
   mainWindow.on('show', () => {
     setClipboardPollRate(500)
-    resumeFileTransferView(createdWindow)
     refreshMainWindow()
   })
-  mainWindow.on('restore', () => {
-    resumeFileTransferView(createdWindow)
-    refreshMainWindow()
-  })
-  mainWindow.on('minimize', () => { fileTransferViewHidden = true })
-  mainWindow.on('hide', () => {
-    fileTransferViewHidden = true
-    setClipboardPollRate(1500)
-  })
+  mainWindow.on('restore', refreshMainWindow)
+  mainWindow.on('hide', () => setClipboardPollRate(1500))
   mainWindow.on('blur', () => {
     setTimeout(() => rememberPreviousForegroundWindow(), 60)
   })
@@ -2497,20 +2489,6 @@ function queueBatchFileCopy(p: string): void {
 let fileTransferPageRequested = false
 let openingFileTransferPromise: Promise<void> | null = null
 let fileTransferViewActive = false
-let fileTransferViewHidden = false
-
-function beginFileTransferView(window: BrowserWindow): void {
-  fileTransferViewActive = true
-  fileTransferViewHidden = false
-  ftServer.clearChatHistory()
-  if (!window.webContents.isCrashed()) window.webContents.send('ft:new-message')
-}
-
-function resumeFileTransferView(window: BrowserWindow): void {
-  if (!fileTransferViewHidden) return
-  fileTransferViewHidden = false
-  if (fileTransferViewActive && !openingFileTransferPromise) beginFileTransferView(window)
-}
 
 function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
   if (isQuitting || window.isDestroyed() || window.webContents.isDestroyed()) return
@@ -2535,11 +2513,9 @@ function raiseAndShowFileTransferWindow(window: BrowserWindow): void {
 
 async function runOpenFileTransferPage(): Promise<void> {
   if (isQuitting) return
-  const reopen = !fileTransferViewActive || !mainWindow?.isVisible() || mainWindow.isMinimized()
   fileTransferPageRequested = true
   if (!mainWindow) createWindow()
   const window = mainWindow!
-  if (reopen) beginFileTransferView(window)
   if (resolveAppMode(config.activeMode) === 'floral') {
     const result = await switchAppMode(window, 'clipboard')
     if (!result.success) {
@@ -2552,6 +2528,7 @@ async function runOpenFileTransferPage(): Promise<void> {
     fileTransferPageRequested = false
     return
   }
+  fileTransferViewActive = true
   await waitForWindowContentReady(window, 3000, mainWindowReadyPromise)
   if (window.isDestroyed()) {
     fileTransferPageRequested = false
@@ -2581,6 +2558,11 @@ function openFileTransferPage(): Promise<void> {
 }
 
 const ftServer = new FileTransferServer({
+  onPhoneSessionStart: () => {
+    const contents = mainWindow?.webContents
+    if (!contents || contents.isDestroyed() || contents.isCrashed()) return
+    contents.send('ft:new-message', true)
+  },
   onPhoneShortcutOpen: () => {
     void openFileTransferPage().catch((error) => {
       fileTransferPageRequested = false
@@ -2686,11 +2668,7 @@ ipcMain.handle('ft:take-open-page-request', (event, restoreView?: boolean) => {
 })
 ipcMain.handle('ft:set-chat-view-active', (event, active: boolean) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return
-  if (active === true) {
-    if (!fileTransferViewActive) beginFileTransferView(mainWindow)
-  } else {
-    fileTransferViewActive = false
-  }
+  fileTransferViewActive = active === true
 })
 ipcMain.handle('ft:get-available-ips', () => getAvailableIps())
 ipcMain.handle('ft:set-display-ip', (_event, ip: string) => ftServer.setDisplayIp(ip))
@@ -2712,6 +2690,13 @@ ipcMain.handle('ft:send-file', (_event, filePath: string): { success: boolean; e
   return msg ? { success: true } : { success: false, error: 'server not running or IP not detected' }
 })
 ipcMain.handle('ft:get-active-path', () => ftSaveDir())
+ipcMain.handle('ft:open-save-folder', async () => {
+  const directory = ftSaveDir()
+  await fs.promises.mkdir(directory, { recursive: true })
+  const error = await shell.openPath(directory)
+  if (error) throw new Error(error)
+  return directory
+})
 ipcMain.handle('ft:choose-save-path', async () => {
   return { canceled: false, path: ftSaveDir() }
 })

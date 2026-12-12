@@ -100,6 +100,7 @@ export interface FileTransferServerCallbacks {
   /** 在线设备变化 */
   onDevicesChange: (devices: FtDeviceInfo[]) => void
   onPhoneShortcutOpen?: () => void
+  onPhoneSessionStart?: () => void
   deviceTrust?: {
     isTrusted: (digest: string) => boolean
     approve: (digest: string, address: string) => Promise<boolean>
@@ -226,6 +227,7 @@ export class FileTransferServer {
   /** 聊天历史（内存，重启清空 —— 与 Tiez ChatState 一致） */
   private messages: FtMessage[] = []
   private nextMessageId = 1
+  private readonly startedPhoneSessions = new Set<string>()
   private onlineDevices = new Map<string, FtDeviceInfo>()
   private uploadSessions = new Map<string, UploadSession>()
   private uploadLocks = new Map<string, Promise<void>>()
@@ -548,10 +550,25 @@ export class FileTransferServer {
       res.writeHead(403).end()
       return
     }
-    if (method === 'POST' && urlPath === '/api/open-desktop') {
+    if (method === 'POST' && (urlPath === '/api/open-desktop' || urlPath === '/api/start-session')) {
       if (!isSameOrigin(req)) {
         res.writeHead(403).end()
         return
+      }
+      if (urlPath === '/api/start-session') {
+        const session = req.headers['x-qpaste-session']
+        if (typeof session !== 'string' || !/^[0-9a-f]{32}$/.test(session)) {
+          res.writeHead(400).end()
+          return
+        }
+        // This boundary is synchronous. A repeated request cannot erase messages that arrived after the original.
+        if (this.startedPhoneSessions.has(session)) {
+          res.writeHead(204).end()
+          return
+        }
+        this.startedPhoneSessions.add(session)
+        this.clearChatHistory()
+        this.cb.onPhoneSessionStart?.()
       }
       this.touch()
       this.cb.onPhoneShortcutOpen?.()

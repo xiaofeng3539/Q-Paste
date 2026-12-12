@@ -106,7 +106,16 @@ export default function FileTransferChat({ status, localIp }: FileTransferChatPr
   }, [contextMenu])
 
   useEffect(() => {
-    const offMsg = window.electronAPI?.onFtNewMessage(fetchMessages)
+    const offMsg = window.electronAPI?.onFtNewMessage((reset) => {
+      if (reset) {
+        // Unmount old previews. The ft-file protocol already serves them with no-store.
+        prevMessagesLengthRef.current = 0
+        setMessages([])
+        setContextMenu(null)
+        setIsUserScrolling(false)
+      }
+      void fetchMessages()
+    })
     fetchMessages()
     window.electronAPI?.ftGetAppLogo().then(setAppLogo).catch(() => {})
     return () => {

@@ -240,6 +240,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ftSendFile: (filePath: string) =>
     ipcRenderer.invoke('ft:send-file', filePath) as Promise<{ success: boolean; error?: string }>,
   ftGetActivePath: () => ipcRenderer.invoke('ft:get-active-path') as Promise<string>,
+  ftOpenSaveFolder: () => ipcRenderer.invoke('ft:open-save-folder') as Promise<string>,
   ftChooseSavePath: () =>
     ipcRenderer.invoke('ft:choose-save-path') as Promise<{ canceled: boolean; path?: string }>,
   ftSaveTempImage: (base64Data: string) => ipcRenderer.invoke('ft:save-temp-image', base64Data) as Promise<string>,
@@ -263,8 +264,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('ft:devices-updated', handler)
     return () => ipcRenderer.removeListener('ft:devices-updated', handler)
   },
-  onFtNewMessage: (callback: () => void) => {
-    const handler = () => callback()
+  onFtNewMessage: (callback: (reset: boolean) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, reset?: boolean) => callback(reset === true)
     ipcRenderer.on('ft:new-message', handler)
     return () => ipcRenderer.removeListener('ft:new-message', handler)
   },

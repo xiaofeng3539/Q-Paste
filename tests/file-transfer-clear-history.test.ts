@@ -13,6 +13,34 @@ function createServer(root = '.') {
 }
 
 describe('清除本机文件传输聊天记录', () => {
+  it('仅同源显式会话事件清空一次，普通唤醒和旧事件重放保留新消息', async () => {
+    const server = createServer()
+    try {
+      const port = await server.start(18868, false, { host: '127.0.0.1' })
+      const origin = `http://127.0.0.1:${port}`
+      const post = (route: string, id?: string, requestOrigin = origin) => fetch(origin + route, {
+        method: 'POST', headers: { Origin: requestOrigin, ...(id ? { 'X-QPaste-Session': id } : {}) },
+      })
+      const start = '/api/start-session'
+      const first = '1'.repeat(32)
+      const second = '2'.repeat(32)
+      server.sendChatText('旧消息')
+      expect((await post('/api/open-desktop')).status).toBe(204)
+      expect((await post(start)).status).toBe(400)
+      expect((await post(start, first, 'http://example.invalid')).status).toBe(403)
+      expect(server.getChatHistory().map(msg => msg.content)).toEqual(['旧消息'])
+      expect((await post(start, first)).status).toBe(204)
+      expect(server.getChatHistory()).toEqual([])
+      server.sendChatText('新消息')
+      expect((await post(start, first)).status).toBe(204)
+      expect(server.getChatHistory().map(msg => msg.content)).toEqual(['新消息'])
+      expect((await post(start, second)).status).toBe(204)
+      server.sendChatText('下一会话')
+      expect((await post(start, first)).status).toBe(204)
+      expect(server.getChatHistory().map(msg => msg.content)).toEqual(['下一会话'])
+    } finally { server.stop() }
+  })
+
   it('清空历史且可重复清空，之后正常收发并保持消息编号递增', () => {
     const server = createServer()
     const first = server.sendChatText('旧消息')
